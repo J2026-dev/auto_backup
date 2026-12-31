@@ -1,0 +1,530 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"github.com/J2026-dev/auto_backup/internal/master/commands"
+	"github.com/J2026-dev/auto_backup/internal/master/db"
+	"github.com/J2026-dev/auto_backup/pkg/protocol"
+)
+
+const snapshotRequestTimeout = 30 * time.Second
+
+type SnapshotHandler struct {
+	DB       *db.Database
+	Hub      SnapshotHub
+	Commands *commands.Service
+
+	timeout     time.Duration
+	sendAndWait func(agentID string, msg protocol.Message, timeout time.Duration) (<-chan protocol.Message, error)
+}
+
+type SnapshotHub interface {
+	IsOnline(agentID string) bool
+	SendAndWait(agentID string, msg protocol.Message, timeout time.Duration) (<-chan protocol.Message, error)
+}
+
+type TaskResultCommandCompleter interface {
+	CompleteTaskResult(ctx context.Context, agentID string, messageID string, result protocol.TaskResultPayload) error
+}
+
+type taskResultCommandCompleterWithApply interface {
+	CompleteTaskResultWith(ctx context.Context, agentID string, messageID string, result protocol.TaskResultPayload, apply func(*gorm.DB) error) (bool, error)
+}
+
+type SnapshotListCommandCompleter interface {
+	CompleteSnapshotListWith(ctx context.Context, agentID string, messageID string, result protocol.SnapshotListRespPayload, apply func(*gorm.DB) error) (bool, error)
+	FailCommandOfType(ctx context.Context, agentID string, messageID string, commandType string, errorText string) error
+}
+
+type snapshotResponse struct {
+	ID         string    `json:"id"`
+	SnapshotID string    `json:"snapshot_id"`
+	Timestamp  time.Time `json:"timestamp"`
+	Time       time.Time `json:"time"`
+	Paths      []string  `json:"paths"`
+	Hostname   string    `json:"hostname"`
+	Username   string    `json:"username"`
+	Size       int64     `json:"size"`
+}
+
+type snapshotRefreshResponse struct {
+	Count     int                `json:"count"`
+	Snapshots []snapshotResponse `json:"snapshots"`
+}
+
+func NewSnapshotHandler(database *db.Database, hub SnapshotHub) *SnapshotHandler {
+	handler := &SnapshotHandler{
+		DB:      database,
+		Hub:     hub,
+		timeout: snapshotRequestTimeout,
+	}
+	handler.sendAndWait = func(agentID string, msg protocol.Message, timeout time.Duration) (<-chan protocol.Message, error) {
+		return handler.Hub.SendAndWait(agentID, msg, timeout)
+	}
+	return handler
+}
+
+func RegisterSnapshotRoutes(rg *gin.RouterGroup, h *SnapshotHandler) {
+	rg.GET("/agents/:id/snapshots", h.ListSnapshots)
+	rg.POST("/agents/:id/snapshots/refresh", h.RefreshSnapshots)
+}
+
+func (h *SnapshotHandler) ListSnapshots(c *gin.Context) {
+	agentID := c.Param("id")
+	if !agentExistsByID(c, h.DB, agentID) {
+		return
+	}
+
+	snapshots, ok := h.loadSnapshotResponses(c, agentID)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "data": snapshots})
+}
+
+func (h *SnapshotHandler) RefreshSnapshots(c *gin.Context) {
+	agentID := c.Param("id")
+	if !agentExistsByID(c, h.DB, agentID) {
+		return
+	}
+	commandService := h.Commands
+	if commandService == nil {
+		writeErrorResponse(c, http.StatusInternalServerError, "command service not configured")
+		return
+	}
+
+	msg, err := protocol.NewMessage(protocol.TypeSnapshotListReq, protocol.SnapshotListReqPayload{AgentID: agentID})
+	if err != nil {
+		writeErrorResponse(c, http.StatusInternalServerError, "encode snapshot list request")
+		return
+	}
+	command, err := commandService.CreateCommand(contextFromGin(c), commands.CreateCommandInput{
+		AgentID: agentID,
+		Type:    protocol.TypeSnapshotListReq,
+		Message: *msg,
+	})
+	if err != nil {
+		writeErrorResponse(c, http.StatusInternalServerError, "database error")
+		return
+	}
+	if h.Hub == nil || !h.Hub.IsOnline(agentID) {
+		writeDataResponse(c, http.StatusAccepted, gin.H{
+			"command_id": command.ID,
+			"message_id": msg.ID,
+		})
+		return
+	}
+
+	wait := h.sendAndWait
+	if wait == nil && h.Hub != nil {
+		wait = h.Hub.SendAndWait
+	}
+	if wait == nil {
+		writeDataResponse(c, http.StatusAccepted, gin.H{
+			"command_id": command.ID,
+			"message_id": msg.ID,
+		})
+		return
+	}
+
+	respCh, err := wait(agentID, *msg, h.timeout)
+	if err != nil {
+		_ = commandService.RecordDispatchFailure(context.Background(), command.ID, err)
+		writeDataResponse(c, http.StatusAccepted, gin.H{
+			"command_id": command.ID,
+			"message_id": msg.ID,
+		})
+		return
+	}
+	if err := commandService.RecordDispatchSuccess(context.Background(), command.ID); err != nil {
+		writeErrorResponse(c, http.StatusInternalServerError, "database error")
+		return
+	}
+
+	select {
+	case resp, ok := <-respCh:
+		h.writeSnapshotRefreshResponse(c, commandService, agentID, msg.ID, resp, ok)
+		return
+	default:
+	}
+
+	select {
+	case resp, ok := <-respCh:
+		h.writeSnapshotRefreshResponse(c, commandService, agentID, msg.ID, resp, ok)
+	case <-c.Request.Context().Done():
+		go h.drainSnapshotRefreshResponse(respCh, commandService, agentID, msg.ID)
+		writeErrorResponse(c, http.StatusGatewayTimeout, "request cancelled")
+	}
+}
+
+func (h *SnapshotHandler) writeSnapshotRefreshResponse(c *gin.Context, commandService *commands.Service, agentID string, messageID string, resp protocol.Message, ok bool) {
+	if !ok {
+		_ = commandService.TimeoutCommand(context.Background(), agentID, messageID)
+		writeErrorResponse(c, http.StatusGatewayTimeout, "timeout waiting for agent response")
+		return
+	}
+	payload, status, message := h.completeSnapshotRefreshResponse(context.Background(), commandService, agentID, messageID, resp)
+	if status != http.StatusOK {
+		writeErrorResponse(c, status, message)
+		return
+	}
+	snapshots, loaded := h.loadSnapshotResponses(c, agentID)
+	if !loaded {
+		return
+	}
+	writeDataResponse(c, http.StatusOK, snapshotRefreshResponse{Count: len(payload.Snapshots), Snapshots: snapshots})
+}
+
+func (h *SnapshotHandler) drainSnapshotRefreshResponse(respCh <-chan protocol.Message, commandService *commands.Service, agentID string, messageID string) {
+	resp, ok := <-respCh
+	if !ok {
+		_ = commandService.TimeoutCommand(context.Background(), agentID, messageID)
+		return
+	}
+	_, _, _ = h.completeSnapshotRefreshResponse(context.Background(), commandService, agentID, messageID, resp)
+}
+
+func (h *SnapshotHandler) completeSnapshotRefreshResponse(ctx context.Context, commandService *commands.Service, agentID string, messageID string, resp protocol.Message) (*protocol.SnapshotListRespPayload, int, string) {
+	if resp.Type != protocol.TypeSnapshotListResp {
+		_ = commandService.FailCommandOfType(ctx, agentID, messageID, protocol.TypeSnapshotListReq, "invalid agent response")
+		return nil, http.StatusBadGateway, "invalid agent response"
+	}
+	payload, err := protocol.ParsePayload[protocol.SnapshotListRespPayload](&resp)
+	if err != nil {
+		_ = commandService.FailCommandOfType(ctx, agentID, messageID, protocol.TypeSnapshotListReq, "invalid agent response")
+		return nil, http.StatusBadGateway, "invalid agent response"
+	}
+	if payload.Error != "" {
+		_ = commandService.FailCommandOfType(ctx, agentID, messageID, protocol.TypeSnapshotListReq, payload.Error)
+		return nil, http.StatusBadGateway, payload.Error
+	}
+	completed, err := commandService.CompleteSnapshotListWith(ctx, agentID, messageID, *payload, func(tx *gorm.DB) error {
+		return upsertSnapshotsDB(tx, agentID, payload.Snapshots)
+	})
+	if err != nil {
+		_ = commandService.FailCommandOfType(ctx, agentID, messageID, protocol.TypeSnapshotListReq, "database error")
+		return nil, http.StatusInternalServerError, "database error"
+	}
+	if !completed {
+		return nil, http.StatusGatewayTimeout, "command is no longer active"
+	}
+	return payload, http.StatusOK, ""
+}
+
+func (h *SnapshotHandler) loadSnapshotResponses(c *gin.Context, agentID string) ([]snapshotResponse, bool) {
+	var snapshots []db.Snapshot
+	if err := h.DB.DB.Where("agent_id = ?", agentID).Order("timestamp DESC").Find(&snapshots).Error; err != nil {
+		writeErrorResponse(c, http.StatusInternalServerError, "database error")
+		return nil, false
+	}
+
+	responses := make([]snapshotResponse, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		response, err := newSnapshotResponse(snapshot)
+		if err != nil {
+			writeErrorResponse(c, http.StatusInternalServerError, "decode snapshot")
+			return nil, false
+		}
+		responses = append(responses, response)
+	}
+	return responses, true
+}
+
+func newSnapshotResponse(snapshot db.Snapshot) (snapshotResponse, error) {
+	var paths []string
+	if snapshot.Paths != "" {
+		if err := json.Unmarshal([]byte(snapshot.Paths), &paths); err != nil {
+			return snapshotResponse{}, err
+		}
+	}
+	return snapshotResponse{
+		ID:         snapshot.SnapshotID,
+		SnapshotID: snapshot.SnapshotID,
+		Timestamp:  snapshot.Timestamp,
+		Time:       snapshot.Timestamp,
+		Paths:      paths,
+		Hostname:   "",
+		Username:   "",
+		Size:       snapshot.Size,
+	}, nil
+}
+
+func NewTaskResultProcessor(database *db.Database, completer ...TaskResultCommandCompleter) func(agentID string, msg protocol.Message) error {
+	return func(agentID string, msg protocol.Message) error {
+		result, err := protocol.ParsePayload[protocol.TaskResultPayload](&msg)
+		if err != nil {
+			return err
+		}
+		if len(completer) > 0 && completer[0] != nil {
+			if withApply, ok := completer[0].(taskResultCommandCompleterWithApply); ok {
+				completed, err := withApply.CompleteTaskResultWith(context.Background(), agentID, msg.ID, *result, func(tx *gorm.DB) error {
+					return upsertCommandLinkedBackupSnapshotsDB(tx, agentID, msg.ID, *result)
+				})
+				if err != nil {
+					return err
+				}
+				if completed || commandExistsByMessage(database, agentID, msg.ID) {
+					return nil
+				}
+			} else if err := completer[0].CompleteTaskResult(context.Background(), agentID, msg.ID, *result); err != nil {
+				return err
+			} else if commandExistsByMessage(database, agentID, msg.ID) {
+				return nil
+			}
+		}
+		return recordTaskResult(database, agentID, msg.ID, *result)
+	}
+}
+
+func commandExistsByMessage(database *db.Database, agentID string, messageID string) bool {
+	if database == nil || database.DB == nil || messageID == "" {
+		return false
+	}
+	query := database.DB.Model(&db.AgentCommand{}).Where("message_id = ?", messageID)
+	if agentID != "" {
+		query = query.Where("agent_id = ?", agentID)
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return false
+	}
+	return count > 0
+}
+
+func NewSnapshotListResponseProcessor(database *db.Database, completer SnapshotListCommandCompleter) func(agentID string, msg protocol.Message) error {
+	return func(agentID string, msg protocol.Message) error {
+		payload, err := protocol.ParsePayload[protocol.SnapshotListRespPayload](&msg)
+		if err != nil {
+			return err
+		}
+		if payload.Error != "" {
+			if completer == nil {
+				return nil
+			}
+			return completer.FailCommandOfType(context.Background(), agentID, msg.ID, protocol.TypeSnapshotListReq, payload.Error)
+		}
+		if completer == nil {
+			return upsertSnapshots(database, agentID, payload.Snapshots)
+		}
+		_, err = completer.CompleteSnapshotListWith(context.Background(), agentID, msg.ID, *payload, func(tx *gorm.DB) error {
+			return upsertSnapshotsDB(tx, agentID, payload.Snapshots)
+		})
+		if err != nil {
+			_ = completer.FailCommandOfType(context.Background(), agentID, msg.ID, protocol.TypeSnapshotListReq, "database error")
+			return err
+		}
+		return nil
+	}
+}
+
+func upsertCommandLinkedBackupSnapshots(database *db.Database, agentID string, messageID string, result protocol.TaskResultPayload) error {
+	if result.TaskType != "backup" || result.Status != "success" || len(result.Snapshots) == 0 || messageID == "" {
+		return nil
+	}
+	if database == nil || database.DB == nil {
+		return errors.New("database not configured")
+	}
+	if agentID == "" {
+		agentID = result.AgentID
+	}
+	linked, err := commandLinkedTaskHistoryExists(database.DB, agentID, messageID)
+	if err != nil || !linked {
+		return err
+	}
+	return upsertSnapshotsDB(database.DB, agentID, result.Snapshots)
+}
+
+func upsertCommandLinkedBackupSnapshotsDB(gormDB *gorm.DB, agentID string, messageID string, result protocol.TaskResultPayload) error {
+	if result.TaskType != "backup" || result.Status != "success" || len(result.Snapshots) == 0 || messageID == "" {
+		return nil
+	}
+	if gormDB == nil {
+		return errors.New("database not configured")
+	}
+	if agentID == "" {
+		agentID = result.AgentID
+	}
+	linked, err := commandLinkedTaskHistoryExists(gormDB, agentID, messageID)
+	if err != nil || !linked {
+		return err
+	}
+	return upsertSnapshotsDB(gormDB, agentID, result.Snapshots)
+}
+
+func commandLinkedTaskHistoryExists(gormDB *gorm.DB, agentID string, messageID string) (bool, error) {
+	var history db.TaskHistory
+	err := gormDB.
+		Where("agent_id = ? AND message_id = ? AND command_id <> ?", agentID, messageID, "").
+		First(&history).Error
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+func recordTaskResult(database *db.Database, agentID string, messageID string, result protocol.TaskResultPayload) error {
+	if database == nil || database.DB == nil {
+		return errors.New("database not configured")
+	}
+	if agentID == "" {
+		agentID = result.AgentID
+	}
+	if messageID != "" {
+		linked, err := commandLinkedTaskHistoryExists(database.DB, agentID, messageID)
+		if err != nil {
+			return err
+		}
+		if linked {
+			return nil
+		}
+	}
+	if result.TaskType == "restore" {
+		return completeRestoreTaskResult(database, agentID, messageID, result)
+	}
+	if result.TaskType == "backup" && result.Status == "success" && len(result.Snapshots) > 0 {
+		return database.DB.Transaction(func(tx *gorm.DB) error {
+			if err := createTaskHistory(tx, agentID, messageID, result); err != nil {
+				return err
+			}
+			return upsertSnapshotsDB(tx, agentID, result.Snapshots)
+		})
+	}
+	return createTaskHistory(database.DB, agentID, messageID, result)
+}
+
+func createTaskHistory(gormDB *gorm.DB, agentID string, messageID string, result protocol.TaskResultPayload) error {
+	startedAt := result.StartedAt
+	finishedAt := result.FinishedAt
+	history := db.TaskHistory{
+		AgentID:    agentID,
+		Type:       result.TaskType,
+		Status:     result.Status,
+		SnapshotID: result.SnapshotID,
+		MessageID:  messageID,
+		StartedAt:  &startedAt,
+		FinishedAt: &finishedAt,
+		DurationMs: result.DurationMs,
+		RepoSize:   result.RepoSize,
+		ErrorLog:   result.ErrorLog,
+	}
+	if result.StartedAt.IsZero() {
+		history.StartedAt = nil
+	}
+	if result.FinishedAt.IsZero() {
+		history.FinishedAt = nil
+	}
+	return gormDB.Create(&history).Error
+}
+
+func completeRestoreTaskResult(database *db.Database, agentID string, messageID string, result protocol.TaskResultPayload) error {
+	startedAt := result.StartedAt
+	finishedAt := result.FinishedAt
+	if messageID != "" {
+		var history db.TaskHistory
+		err := database.DB.
+			Where("agent_id = ? AND type = ? AND status = ? AND message_id = ?", agentID, "restore", "running", messageID).
+			First(&history).Error
+		if err == nil {
+			history.Status = result.Status
+			history.DurationMs = result.DurationMs
+			history.RepoSize = result.RepoSize
+			history.ErrorLog = result.ErrorLog
+			if result.SnapshotID != "" {
+				history.SnapshotID = result.SnapshotID
+			}
+			if !result.StartedAt.IsZero() {
+				history.StartedAt = &startedAt
+			}
+			if !result.FinishedAt.IsZero() {
+				history.FinishedAt = &finishedAt
+			}
+			return database.DB.Save(&history).Error
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+	}
+
+	history := db.TaskHistory{
+		AgentID:    agentID,
+		Type:       result.TaskType,
+		Status:     result.Status,
+		SnapshotID: result.SnapshotID,
+		MessageID:  messageID,
+		StartedAt:  &startedAt,
+		FinishedAt: &finishedAt,
+		DurationMs: result.DurationMs,
+		RepoSize:   result.RepoSize,
+		ErrorLog:   result.ErrorLog,
+	}
+	if result.StartedAt.IsZero() {
+		history.StartedAt = nil
+	}
+	if result.FinishedAt.IsZero() {
+		history.FinishedAt = nil
+	}
+	return database.DB.Create(&history).Error
+}
+
+func upsertSnapshots(database *db.Database, agentID string, snapshots []protocol.SnapshotInfo) error {
+	if database == nil || database.DB == nil {
+		return errors.New("database not configured")
+	}
+	return upsertSnapshotsDB(database.DB, agentID, snapshots)
+}
+
+func upsertSnapshotsDB(gormDB *gorm.DB, agentID string, snapshots []protocol.SnapshotInfo) error {
+	for _, snapshotInfo := range snapshots {
+		if snapshotInfo.ID == "" {
+			continue
+		}
+		paths, err := json.Marshal(snapshotInfo.Paths)
+		if err != nil {
+			return err
+		}
+
+		snapshot := db.Snapshot{
+			AgentID:    agentID,
+			SnapshotID: snapshotInfo.ID,
+			Timestamp:  snapshotInfo.Time,
+			Paths:      string(paths),
+			Size:       snapshotInfo.Size,
+		}
+		err = gormDB.Clauses(clause.OnConflict{
+			Columns: []clause.Column{
+				{Name: "agent_id"},
+				{Name: "snapshot_id"},
+			},
+			DoUpdates: clause.AssignmentColumns([]string{"timestamp", "paths", "size"}),
+		}).Create(&snapshot).Error
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func agentExistsByID(c *gin.Context, database *db.Database, agentID string) bool {
+	var agent db.Agent
+	if err := database.DB.First(&agent, "id = ?", agentID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErrorResponse(c, http.StatusNotFound, "agent not found")
+			return false
+		}
+		writeErrorResponse(c, http.StatusInternalServerError, "database error")
+		return false
+	}
+	return true
+}

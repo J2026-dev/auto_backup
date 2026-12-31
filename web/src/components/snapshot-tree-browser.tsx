@@ -1,0 +1,593 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderSearch,
+  RefreshCw,
+} from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Skeleton } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
+import { browseSnapshot } from "@/services/snapshots";
+import { SnapshotFileEntry } from "@/types/snapshot";
+
+export interface SnapshotTreeBrowserProps {
+  agentId: string;
+  snapshotId: string;
+  isAgentOnline: boolean;
+  selectedPaths: string[];
+  onSelectedPathsChange: (paths: string[]) => void;
+}
+
+interface TreeNode {
+  name: string;
+  path: string;
+  type: "file" | "dir";
+  size: number;
+  mtime: string;
+  children: TreeNode[] | null;
+  loading: boolean;
+  error?: string;
+}
+
+export function SnapshotTreeBrowser({
+  agentId,
+  snapshotId,
+  isAgentOnline,
+  selectedPaths,
+  onSelectedPathsChange,
+}: SnapshotTreeBrowserProps) {
+  const [expanded, setExpanded] = useState(false);
+  const [rootNodes, setRootNodes] = useState<TreeNode[]>([]);
+  const [rootLoading, setRootLoading] = useState(false);
+  const [rootError, setRootError] = useState<string | null>(null);
+  const inflightRef = useRef<Set<string>>(new Set());
+
+  const selectedPathSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
+
+  useEffect(() => {
+    setExpanded(false);
+    setRootNodes([]);
+    setRootLoading(false);
+    setRootError(null);
+  }, [agentId, snapshotId]);
+
+  const loadChildren = useCallback(
+    async (path?: string): Promise<TreeNode[]> => {
+      const resp = await browseSnapshot(agentId, {
+        snapshot_id: snapshotId,
+        ...(path ? { path } : {}),
+      });
+      if (resp.error) {
+        throw new Error(resp.error);
+      }
+      return buildTreeNodes(resp.entries ?? [], path);
+    },
+    [agentId, snapshotId],
+  );
+
+  const handleExpand = useCallback(async () => {
+    if (!isAgentOnline) return;
+    setExpanded(true);
+    setRootLoading(true);
+    setRootError(null);
+    try {
+      const nodes = await loadChildren();
+      setRootNodes(nodes);
+    } catch (err: any) {
+      setRootError(err?.message || "请求超时或 Agent 异常");
+    } finally {
+      setRootLoading(false);
+    }
+  }, [isAgentOnline, loadChildren]);
+
+  const handleRefresh = useCallback(async () => {
+    if (!isAgentOnline) return;
+    setRootLoading(true);
+    setRootError(null);
+    try {
+      const nodes = await loadChildren();
+      setRootNodes(nodes);
+    } catch (err: any) {
+      setRootError(err?.message || "请求超时或 Agent 异常");
+    } finally {
+      setRootLoading(false);
+    }
+  }, [isAgentOnline, loadChildren]);
+
+  const updateNodeAtPath = useCallback(
+    (
+      nodeList: TreeNode[],
+      targetPath: string,
+      updater: (node: TreeNode) => TreeNode,
+    ): TreeNode[] => {
+      return nodeList.map((node) => {
+        if (node.path === targetPath) {
+          return updater(node);
+        }
+        if (node.children && targetPath.startsWith(node.path + "/")) {
+          return {
+            ...node,
+            children: updateNodeAtPath(node.children, targetPath, updater),
+          };
+        }
+        return node;
+      });
+    },
+    [],
+  );
+
+  const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
+
+  const handleToggle = useCallback(
+    (path: string) => {
+      const node = findNode(rootNodes, path);
+      if (!node || node.type !== "dir") return;
+
+      const isExpanded = expandedNodes.has(path);
+      if (isExpanded) {
+        setExpandedNodes((prev) => {
+          const next = new Set(prev);
+          next.delete(path);
+          return next;
+        });
+        return;
+      }
+
+      setExpandedNodes((prev) => {
+        const next = new Set(prev);
+        next.add(path);
+        return next;
+      });
+
+      if (node.children !== null) return;
+
+      if (inflightRef.current.has(path)) return;
+      inflightRef.current.add(path);
+
+      setRootNodes((prev) =>
+        updateNodeAtPath(prev, path, (n) => ({ ...n, loading: true })),
+      );
+
+      loadChildren(path)
+        .then((children) => {
+          setRootNodes((prev) =>
+            updateNodeAtPath(prev, path, (n) => ({
+              ...n,
+              children,
+              loading: false,
+              error: undefined,
+            })),
+          );
+        })
+        .catch((err: any) => {
+          setRootNodes((prev) =>
+            updateNodeAtPath(prev, path, (n) => ({
+              ...n,
+              children: [],
+              loading: false,
+              error: err?.message || "加载失败",
+            })),
+          );
+        })
+        .finally(() => {
+          inflightRef.current.delete(path);
+        });
+    },
+    [rootNodes, expandedNodes, loadChildren, updateNodeAtPath],
+  );
+
+  const handleCheck = useCallback(
+    (node: TreeNode, checked: boolean) => {
+      if (checked) {
+        const next = [...selectedPaths];
+        for (const path of collectLoadedPaths(node)) {
+          if (!next.includes(path)) {
+            next.push(path);
+          }
+        }
+        onSelectedPathsChange(next);
+        return;
+      }
+
+      const selectedAncestors = selectedPaths.filter((path) =>
+        isAncestorPath(path, node.path),
+      );
+      const next = selectedPaths.filter((path) => {
+        if (isSameOrDescendantPath(path, node.path)) {
+          return false;
+        }
+        return !isAncestorPath(path, node.path);
+      });
+
+      for (const ancestorPath of selectedAncestors) {
+        const ancestor = findNode(rootNodes, ancestorPath);
+        if (!ancestor) {
+          continue;
+        }
+        for (const path of collectLoadedPathsExcluding(ancestor, node.path)) {
+          if (!next.includes(path)) {
+            next.push(path);
+          }
+        }
+      }
+
+      onSelectedPathsChange(next);
+    },
+    [onSelectedPathsChange, rootNodes, selectedPaths],
+  );
+
+  if (!expanded) {
+    return (
+      <div className="rounded-lg border bg-card p-3">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="w-full"
+          disabled={!isAgentOnline}
+          onClick={handleExpand}
+        >
+          <FolderSearch className="h-4 w-4" />
+          {isAgentOnline ? "浏览快照内容" : "需要节点在线才能浏览"}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="overflow-hidden rounded-lg border bg-card">
+      <div className="flex items-center justify-between gap-2 border-b bg-muted/50 px-3 py-2">
+        <span className="min-w-0 truncate text-xs font-medium">快照内容</span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-9 shrink-0"
+          disabled={!isAgentOnline || rootLoading}
+          onClick={handleRefresh}
+          aria-label="刷新快照内容"
+        >
+          <RefreshCw className={cn("h-3.5 w-3.5", rootLoading && "animate-spin")} />
+        </Button>
+      </div>
+
+      <div className="max-h-[350px] overflow-y-auto">
+        {rootLoading ? (
+          <LoadingRows />
+        ) : rootError ? (
+          <div className="p-4">
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertTitle>无法读取快照内容</AlertTitle>
+              <AlertDescription className="text-xs">
+                {rootError}
+              </AlertDescription>
+            </Alert>
+          </div>
+        ) : rootNodes.length === 0 ? (
+          <div className="p-8 text-center text-sm text-muted-foreground">快照为空</div>
+        ) : (
+          <div className="py-1">
+            {rootNodes.map((node) => (
+              <TreeNodeRow
+                key={node.path}
+                node={node}
+                depth={0}
+                expandedNodes={expandedNodes}
+                onToggle={handleToggle}
+                selectedPathSet={selectedPathSet}
+                onCheck={handleCheck}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {selectedPaths.length > 0 && (
+        <div className="flex items-center justify-between gap-3 border-t bg-muted/30 px-3 py-2">
+          <span className="min-w-0 truncate text-xs text-muted-foreground">
+            已选中 {selectedPaths.length} 项
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-9 shrink-0 px-3 text-xs"
+            onClick={() => onSelectedPathsChange([])}
+          >
+            清除选择
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TreeNodeRow({
+  node,
+  depth,
+  expandedNodes,
+  onToggle,
+  selectedPathSet,
+  onCheck,
+}: {
+  node: TreeNode;
+  depth: number;
+  expandedNodes: Set<string>;
+  onToggle: (path: string) => void;
+  selectedPathSet: Set<string>;
+  onCheck: (node: TreeNode, checked: boolean) => void;
+}) {
+  const isDir = node.type === "dir";
+  const isExpanded = expandedNodes.has(node.path);
+  const checked = isNodeChecked(node, selectedPathSet);
+
+  return (
+    <>
+      <div
+        className="group flex min-h-11 items-center gap-1 px-2 py-1 hover:bg-muted/50 has-[[aria-checked=true]]:bg-secondary"
+        data-snapshot-tree-row=""
+        style={{ paddingLeft: `${depth * 16 + 8}px` }}
+      >
+        {isDir ? (
+          <button
+            type="button"
+            className="flex size-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+            aria-expanded={isExpanded}
+            onClick={() => onToggle(node.path)}
+            aria-label={`${isExpanded ? "折叠" : "展开"} ${node.path}`}
+          >
+            {node.loading ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : isExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </button>
+        ) : (
+          <span className="size-7 shrink-0" aria-hidden="true" />
+        )}
+
+        <button
+          type="button"
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-1.5 text-left",
+            isDir ? "cursor-pointer" : "cursor-default",
+          )}
+          onClick={() => {
+            if (isDir) onToggle(node.path);
+          }}
+          disabled={!isDir}
+        >
+          {isDir ? (
+            isExpanded ? (
+              <FolderOpen className="h-4 w-4 shrink-0 fill-primary/15 text-primary" />
+            ) : (
+              <Folder className="h-4 w-4 shrink-0 fill-primary/15 text-primary" />
+            )
+          ) : (
+            <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <span className="min-w-0 truncate text-sm text-foreground">{node.name}</span>
+        </button>
+
+        <span className="w-16 shrink-0 truncate text-right text-xs text-muted-foreground">
+          {formatSize(node.size)}
+        </span>
+
+        <Checkbox
+          checked={checked}
+          onCheckedChange={(value) => onCheck(node, value === true)}
+          className="shrink-0"
+          aria-label={`选择 ${node.path}`}
+        />
+      </div>
+
+      {isDir && isExpanded && node.error && (
+        <div
+          className="px-2 py-1 text-xs text-destructive"
+          style={{ paddingLeft: `${(depth + 1) * 16 + 28}px` }}
+        >
+          {node.error}
+        </div>
+      )}
+
+      {isDir && isExpanded && node.children !== null && (
+        <>
+          {node.children.length === 0 && !node.loading && !node.error ? (
+            <div
+              className="px-2 py-1 text-xs text-muted-foreground"
+              style={{ paddingLeft: `${(depth + 1) * 16 + 28}px` }}
+            >
+              空目录
+            </div>
+          ) : (
+            node.children.map((child) => (
+              <TreeNodeRow
+                key={child.path}
+                node={child}
+                depth={depth + 1}
+                expandedNodes={expandedNodes}
+                onToggle={onToggle}
+                selectedPathSet={selectedPathSet}
+                onCheck={onCheck}
+              />
+            ))
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+function LoadingRows() {
+  return (
+    <div className="space-y-2 p-2">
+      {[1, 2, 3, 4, 5].map((i) => (
+        <Skeleton key={i} className="h-7 w-full" />
+      ))}
+      <p className="pt-2 text-center text-xs text-muted-foreground">正在读取快照内容...</p>
+    </div>
+  );
+}
+
+function sortEntries(entries: SnapshotFileEntry[]): SnapshotFileEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
+    return a.path.localeCompare(b.path);
+  });
+}
+
+function buildTreeNodes(entries: SnapshotFileEntry[], parentPath?: string): TreeNode[] {
+  const nodeMap = new Map<string, TreeNode>();
+  const roots: TreeNode[] = [];
+  const scopedEntries = sortEntries(entries).filter((entry) =>
+    isInBrowseScope(entry.path, parentPath),
+  );
+
+  for (const entry of scopedEntries) {
+    nodeMap.set(entry.path, {
+      name: getPathName(entry.path),
+      path: entry.path,
+      type: entry.type,
+      size: entry.size,
+      mtime: entry.mtime,
+      children: entry.type === "dir" ? null : [],
+      loading: false,
+    });
+  }
+
+  for (const entry of scopedEntries) {
+    const node = nodeMap.get(entry.path);
+    if (!node) {
+      continue;
+    }
+
+    const parent = nodeMap.get(getParentPath(entry.path) ?? "");
+    if (parent) {
+      parent.children = [...(parent.children ?? []), node];
+      continue;
+    }
+
+    roots.push(node);
+  }
+
+  return sortTreeNodes(roots);
+}
+
+function sortTreeNodes(nodes: TreeNode[]): TreeNode[] {
+  return [...nodes]
+    .sort((a, b) => {
+      if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
+      return a.path.localeCompare(b.path);
+    })
+    .map((node) => ({
+      ...node,
+      children: node.children ? sortTreeNodes(node.children) : node.children,
+    }));
+}
+
+function isInBrowseScope(path: string, parentPath?: string): boolean {
+  if (!parentPath) {
+    return path !== "/";
+  }
+  return isDescendantPath(path, parentPath);
+}
+
+function getPathName(path: string): string {
+  const parts = path.split("/").filter(Boolean);
+  return parts[parts.length - 1] || path;
+}
+
+function getParentPath(path: string): string | null {
+  const parts = path.split("/").filter(Boolean);
+  if (parts.length <= 1) {
+    return null;
+  }
+  const prefix = path.startsWith("/") ? "/" : "";
+  return `${prefix}${parts.slice(0, -1).join("/")}`;
+}
+
+function collectLoadedPaths(node: TreeNode): string[] {
+  return [
+    node.path,
+    ...(node.children?.flatMap((child) => collectLoadedPaths(child)) ?? []),
+  ];
+}
+
+function collectLoadedPathsExcluding(node: TreeNode, excludedPath: string): string[] {
+  if (isSameOrDescendantPath(node.path, excludedPath)) {
+    return [];
+  }
+  if (isAncestorPath(node.path, excludedPath)) {
+    return node.children?.flatMap((child) =>
+      collectLoadedPathsExcluding(child, excludedPath),
+    ) ?? [];
+  }
+  return collectLoadedPaths(node);
+}
+
+function isNodeChecked(node: TreeNode, selectedPathSet: Set<string>): boolean {
+  if (selectedPathSet.has(node.path) || hasSelectedAncestor(node.path, selectedPathSet)) {
+    return true;
+  }
+  if (node.type === "dir" && node.children && node.children.length > 0) {
+    return node.children.every((child) => isNodeChecked(child, selectedPathSet));
+  }
+  return false;
+}
+
+function hasSelectedAncestor(path: string, selectedPathSet: Set<string>): boolean {
+  for (const selectedPath of selectedPathSet) {
+    if (isAncestorPath(selectedPath, path)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSameOrDescendantPath(path: string, parentPath: string): boolean {
+  return path === parentPath || isDescendantPath(path, parentPath);
+}
+
+function isDescendantPath(path: string, parentPath: string): boolean {
+  if (parentPath === "/") {
+    return path !== "/" && path.startsWith("/");
+  }
+  const prefix = parentPath.endsWith("/") ? parentPath : `${parentPath}/`;
+  return path.startsWith(prefix);
+}
+
+function isAncestorPath(candidate: string, path: string): boolean {
+  if (candidate === path) {
+    return false;
+  }
+  return isDescendantPath(path, candidate);
+}
+
+function findNode(nodes: TreeNode[], path: string): TreeNode | null {
+  for (const node of nodes) {
+    if (node.path === path) return node;
+    if (node.children) {
+      const found = findNode(node.children, path);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes === 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}

@@ -1,0 +1,20 @@
+# Binaries
+bin/
+*.exe
+
+# Data
+data/
+.playwright-cli/
+
+# Development plans and specs (intermediate artifacts)
+docs/superpowers/
+.worktrees/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+
+# Frontend build output embedded by Go
+internal/master/api/frontend_dist/*
+!internal/master/api/frontend_dist/index.html

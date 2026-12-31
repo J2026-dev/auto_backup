@@ -1,0 +1,10 @@
+name: auto_backup
+services:
+  auto_backup:
+    container_name: auto_backup
+    image: ghcr.io/j2026-dev/auto_backup:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
