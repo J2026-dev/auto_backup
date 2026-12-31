@@ -6,6 +6,8 @@
 
 **Language:** [中文](README.md) | English
 
+[Latest release](https://github.com/J2026-dev/auto_backup/releases/latest) · Agent: [Linux AMD64](https://github.com/J2026-dev/auto_backup/releases/latest/download/auto_backup-agent-linux-amd64) · [Linux ARM64](https://github.com/J2026-dev/auto_backup/releases/latest/download/auto_backup-agent-linux-arm64) · [SHA-256](https://github.com/J2026-dev/auto_backup/releases/latest/download/checksums.txt)
+
 [J2026-dev/auto_backup](https://github.com/J2026-dev/auto_backup) is based on [momo-z/VaultFleet](https://github.com/momo-z/VaultFleet). Thank you to the original author and contributors. This fork retains the original [MIT license and copyright notice](LICENSE).
 
 auto_backup is a centralized backup management system for multiple VPS or Linux servers. It uses a **Master + Agent** architecture: the Master provides the Web UI, API, policy management, task history, snapshots, and notifications; each Agent connects back to the Master, receives backup policies, and writes backup data directly to object storage, WebDAV, SFTP, cloud drives, or other rclone backends through `restic` and `rclone`.
@@ -53,38 +55,9 @@ Backup data does not pass through the Master. The Master manages the control pla
 
 On existing Linux nodes keep the `vaultfleet-agent` service and `/etc/vaultfleet/` configuration. Replace the binary in place without re-enrolling. Existing databases, backup metadata and repository paths remain unchanged. Update Prometheus queries from the `vaultfleet_` metric prefix to `auto_backup_`.
 
-### Before the first release: build from source
-
-Use this path until the public image and first stable Release are available. Run on Linux, starting in the repository root if you already have a checkout. For an existing installation, [export the Master data](docs/disaster-recovery.md#主控导出) first. Stop the old container before reusing its data volume. Do not run two Masters against the same directory or re-enroll existing Agents.
-
-```bash
-git clone https://github.com/J2026-dev/auto_backup.git
-cd auto_backup
-make build-master
-mkdir -p ./data/downloads
-arch=amd64  # Choose amd64 or arm64 for the target Agent
-GOOS=linux GOARCH="$arch" make build-agent
-install -m 0644 bin/auto_backup-agent "./data/downloads/agent-linux-$arch"
-sha256sum "./data/downloads/agent-linux-$arch"
-./bin/auto_backup-master --data-dir ./data --addr :8080
-```
-
-For Docker, skip `make build-master` and replace the last line with `make docker-build && docker compose up -d --pull never auto_backup` to build and run the Master locally with the same `./data:/data` mount. The `downloads` directory serves public Agent binaries only. Keep configuration, keys and backups out of it.
-
-Initialize the administrator in the Web UI and add a node. Select **Master 服务器** (Master) and expand **源码安装 / 自定义 Agent 下载**. Enter `https://MASTER_HOST/download/agent-linux-amd64` (adjust the architecture) and the SHA-256 printed above. Replace `MASTER_HOST` with a Master address reachable from the new node. Run the generated command there as root, for example:
-
-```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
-  --server https://MASTER_HOST --token 'ek_REPLACE_ME' \
-  --agent-url https://MASTER_HOST/download/agent-linux-amd64 \
-  --agent-sha256 'REPLACE_WITH_THE_64_HEX_DIGITS_FROM_SHA256SUM'
-```
-
-This does not require a GHCR image or Release from this project. Build dependencies, restic and rclone may still require network access. A development Master (`dev`) does not advertise updates. Continue to [Typical Workflow](#typical-workflow).
-
-### After publication: prebuilt artifacts
-
 ### 1. Start The Master
+
+For an existing installation, [export the Master data](docs/disaster-recovery.md#主控导出) first. Stop the old container before reusing its data volume. Do not run two Masters against the same directory or re-enroll existing Agents.
 
 From the repository root containing `docker-compose.yml`:
 
@@ -98,6 +71,8 @@ Default image:
 ghcr.io/j2026-dev/auto_backup:latest
 ```
 
+If your servers cannot reach GHCR or GitHub Releases, [build from source](#build-from-source).
+
 The service listens on `http://localhost:8080` and stores persistent data in `./data`:
 
 ```text
@@ -107,7 +82,7 @@ data/
 └── rollback/
 ```
 
-Or run the container directly:
+Alternatively, pin the image to a release with Docker. This example uses [v0.1.0](https://github.com/J2026-dev/auto_backup/releases/tag/v0.1.0):
 
 ```bash
 docker run -d \
@@ -115,7 +90,7 @@ docker run -d \
   -p 8080:8080 \
   -v "$(pwd)/data:/data" \
   --restart unless-stopped \
-  ghcr.io/j2026-dev/auto_backup:latest
+  ghcr.io/j2026-dev/auto_backup:v0.1.0
 ```
 
 Initialize the administrator account on first Web UI access.
@@ -158,6 +133,35 @@ curl -fsSL https://raw.githubusercontent.com/J2026-dev/auto_backup/main/build/un
 ```
 
 This stops and removes only the new `auto_backup-agent` service and executable. It preserves configuration, logs, `restic`, and `rclone`. Protect or dispose of retained credentials separately when retiring the node. **Do not uninstall to upgrade.** The installer refuses to overwrite an existing `agent.yaml`. For manual upgrades, verify the new binary for your architecture, stop the service, replace `/usr/local/bin/auto_backup-agent` in place and restart it.
+
+### Build from source
+
+To host your own Agent downloads, build both components on Linux. Start in the repository root if you already have a checkout.
+
+```bash
+git clone https://github.com/J2026-dev/auto_backup.git
+cd auto_backup
+make build-master
+mkdir -p ./data/downloads
+arch=amd64  # Choose amd64 or arm64 for the target Agent
+GOOS=linux GOARCH="$arch" make build-agent
+install -m 0644 bin/auto_backup-agent "./data/downloads/agent-linux-$arch"
+sha256sum "./data/downloads/agent-linux-$arch"
+./bin/auto_backup-master --data-dir ./data --addr :8080
+```
+
+For Docker, skip `make build-master` and replace the last line with `make docker-build && docker compose up -d --pull never auto_backup` to build and run the Master locally with the same `./data:/data` mount. The `downloads` directory serves public Agent binaries only. Keep configuration, keys and backups out of it.
+
+Initialize the administrator in the Web UI and add a node. Select **Master 服务器** (Master) and expand **源码安装 / 自定义 Agent 下载**. Enter `https://MASTER_HOST/download/agent-linux-amd64` (adjust the architecture) and the SHA-256 printed above. Replace `MASTER_HOST` with a Master address reachable from the new node. Run the generated command there as root, for example:
+
+```bash
+curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+  --server https://MASTER_HOST --token 'ek_REPLACE_ME' \
+  --agent-url https://MASTER_HOST/download/agent-linux-amd64 \
+  --agent-sha256 'REPLACE_WITH_THE_64_HEX_DIGITS_FROM_SHA256SUM'
+```
+
+This does not require a GHCR image or Release from this project. Build dependencies, restic and rclone may still require network access. A development Master (`dev`) does not advertise updates. Continue to [Typical Workflow](#typical-workflow).
 
 ## Typical Workflow
 

@@ -6,6 +6,8 @@
 
 **Language:** 中文 | [English](README.en.md)
 
+[最新正式版](https://github.com/J2026-dev/auto_backup/releases/latest) · Agent：[Linux AMD64](https://github.com/J2026-dev/auto_backup/releases/latest/download/auto_backup-agent-linux-amd64) · [Linux ARM64](https://github.com/J2026-dev/auto_backup/releases/latest/download/auto_backup-agent-linux-arm64) · [SHA-256](https://github.com/J2026-dev/auto_backup/releases/latest/download/checksums.txt)
+
 [J2026-dev/auto_backup](https://github.com/J2026-dev/auto_backup) 基于 [momo-z/VaultFleet](https://github.com/momo-z/VaultFleet) 改编，感谢原作者和所有贡献者。本项目保留原项目的 [MIT 许可证与版权声明](LICENSE)。
 
 auto_backup 是一个面向多台 VPS / Linux 服务器的集中式备份管理系统。它采用 **Master + Agent** 架构：Master 提供 Web UI、API、策略管理、任务历史、快照和通知；Agent 安装在每台服务器上，主动连接 Master，接收备份策略，并使用 `restic` + `rclone` 将备份数据直接写入对象存储、WebDAV、SFTP、网盘或其他 rclone 后端。
@@ -53,38 +55,9 @@ auto_backup 是一个面向多台 VPS / Linux 服务器的集中式备份管理�
 
 已有 Linux 节点请保留 `vaultfleet-agent` 服务和 `/etc/vaultfleet/` 配置，按原路径替换二进制，无需重新注册。旧数据库、备份元数据和已有仓库路径保持不变。使用 Prometheus 的部署请将查询中的 `vaultfleet_` 指标前缀改为 `auto_backup_`。
 
-### 首次发布前：从源码安装
-
-在本仓库发布公开镜像和首个正式 Release 之前，请走这条路径。以下命令在 Linux 上运行；已有源码时直接进入仓库根目录。已有部署请先[导出主控数据](docs/disaster-recovery.md#主控导出)，停用旧容器后再复用原数据卷。不要让两个 Master 同时访问同一目录，也不要重新注册已有节点。
-
-```bash
-git clone https://github.com/J2026-dev/auto_backup.git
-cd auto_backup
-make build-master
-mkdir -p ./data/downloads
-arch=amd64  # 按目标节点选择 amd64 或 arm64
-GOOS=linux GOARCH="$arch" make build-agent
-install -m 0644 bin/auto_backup-agent "./data/downloads/agent-linux-$arch"
-sha256sum "./data/downloads/agent-linux-$arch"
-./bin/auto_backup-master --data-dir ./data --addr :8080
-```
-
-使用 Docker 时，跳过 `make build-master`，用 `make docker-build && docker compose up -d --pull never auto_backup` 代替最后一行，在本机构建并启动 Master。容器仍挂载 `./data:/data`。`downloads` 是公开下载目录，只放可公开的 Agent 二进制，不放配置、密钥或备份。
-
-打开 Web UI 初始化管理员并添加节点。选择 **Master 服务器 → 源码安装 / 自定义 Agent 下载**，填写 `https://MASTER_HOST/download/agent-linux-amd64`（按架构修改）和上一步的 SHA-256。将 `MASTER_HOST` 换成节点可达的 Master 地址，在新节点上以 root 运行生成的命令。例如：
-
-```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
-  --server https://MASTER_HOST --token 'ek_REPLACE_ME' \
-  --agent-url https://MASTER_HOST/download/agent-linux-amd64 \
-  --agent-sha256 '替换为上一步的64位十六进制摘要'
-```
-
-这条路径不依赖本仓库的 GHCR 或 Release，但构建依赖、restic 和 rclone 仍可能需要联网下载。开发版 Master（`dev`）不推送更新。已按此方式安装可跳到[典型使用流程](#典型使用流程)。
-
-### 正式发布后：使用预构建产物
-
 ### 1. 启动 Master
+
+已有部署请先[导出主控数据](docs/disaster-recovery.md#主控导出)，停用旧容器后再复用原数据卷。不要让两个 Master 同时访问同一目录，也不要重新注册已有节点。
 
 在包含 `docker-compose.yml` 的仓库根目录使用 Docker Compose：
 
@@ -98,6 +71,8 @@ docker compose up -d auto_backup
 ghcr.io/j2026-dev/auto_backup:latest
 ```
 
+如果服务器无法访问 GHCR 或 GitHub Release，可以[从源码安装](#从源码安装)。
+
 服务监听 `http://localhost:8080`，数据保存在当前目录的 `./data`：
 
 ```text
@@ -107,7 +82,7 @@ data/
 └── rollback/
 ```
 
-也可以使用 Docker 直接启动：
+也可以用 Docker 指定正式版启动，以下以 [v0.1.0](https://github.com/J2026-dev/auto_backup/releases/tag/v0.1.0) 为例：
 
 ```bash
 docker run -d \
@@ -115,7 +90,7 @@ docker run -d \
   -p 8080:8080 \
   -v "$(pwd)/data:/data" \
   --restart unless-stopped \
-  ghcr.io/j2026-dev/auto_backup:latest
+  ghcr.io/j2026-dev/auto_backup:v0.1.0
 ```
 
 首次访问 Web UI 时，需要初始化管理员账号。
@@ -165,6 +140,35 @@ curl -fsSL https://raw.githubusercontent.com/J2026-dev/auto_backup/main/build/un
 ```
 
 该脚本仅停止并移除新版 `auto_backup-agent` 服务及其程序，保留配置、日志、`restic` 和 `rclone`。配置仍含敏感信息，退役节点时请单独妥善处理。**升级请勿卸载**。安装脚本不会覆盖已有 `agent.yaml`；手动升级请校验同架构二进制、停止服务、原位更换 `/usr/local/bin/auto_backup-agent` 后重启。
+
+### 从源码安装
+
+需要自行托管 Agent 时，可以在 Linux 上同时构建 Master 和 Agent。已有源码时直接进入仓库根目录。
+
+```bash
+git clone https://github.com/J2026-dev/auto_backup.git
+cd auto_backup
+make build-master
+mkdir -p ./data/downloads
+arch=amd64  # 按目标节点选择 amd64 或 arm64
+GOOS=linux GOARCH="$arch" make build-agent
+install -m 0644 bin/auto_backup-agent "./data/downloads/agent-linux-$arch"
+sha256sum "./data/downloads/agent-linux-$arch"
+./bin/auto_backup-master --data-dir ./data --addr :8080
+```
+
+使用 Docker 时，跳过 `make build-master`，用 `make docker-build && docker compose up -d --pull never auto_backup` 代替最后一行，在本机构建并启动 Master。容器仍挂载 `./data:/data`。`downloads` 是公开下载目录，只放可公开的 Agent 二进制，不放配置、密钥或备份。
+
+打开 Web UI 初始化管理员并添加节点。选择 **Master 服务器 → 源码安装 / 自定义 Agent 下载**，填写 `https://MASTER_HOST/download/agent-linux-amd64`（按架构修改）和上一步的 SHA-256。将 `MASTER_HOST` 换成节点可达的 Master 地址，在新节点上以 root 运行生成的命令。例如：
+
+```bash
+curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+  --server https://MASTER_HOST --token 'ek_REPLACE_ME' \
+  --agent-url https://MASTER_HOST/download/agent-linux-amd64 \
+  --agent-sha256 '替换为上一步的64位十六进制摘要'
+```
+
+这条路径不依赖本仓库的 GHCR 或 Release，但构建依赖、restic 和 rclone 仍可能需要联网下载。开发版 Master（`dev`）不推送更新。已按此方式安装可跳到[典型使用流程](#典型使用流程)。
 
 ## 典型使用流程
 

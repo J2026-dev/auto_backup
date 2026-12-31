@@ -4,7 +4,7 @@
 
 ## 发布前
 
-- 仓库为 [J2026-dev/auto_backup](https://github.com/J2026-dev/auto_backup)，安装和卸载脚本的 raw 链接使用 `main`。确认分支、Release 资产和脚本可供目标节点访问。首次发布前按 [README 的源码安装步骤](../README.md#首次发布前从源码安装) 部署，不依赖本仓库的 `latest` 产物。
+- 仓库为 [J2026-dev/auto_backup](https://github.com/J2026-dev/auto_backup)，安装和卸载脚本的 raw 链接使用 `main`。确认分支、Release 资产和脚本可供目标节点访问。无法访问预构建产物时，可按 [README 的源码安装步骤](../README.md#从源码安装) 部署。
 - 确认 Actions 可以运行 [Release 工作流](../.github/workflows/release.yml)，允许发布任务写入仓库 Release 和 GHCR Packages。首次推送镜像后，将 `ghcr.io/j2026-dev/auto_backup` 设为 Public，才能匿名拉取。
 - 仅使用准备正式发布的版本号。源码构建默认使用 `dev`，不会下发自动更新。`make docker-build VERSION=v0.1.0` 会将版本号写入 Master 并在本地打标签，不会自动发布 Agent。
 
@@ -27,7 +27,7 @@
 
 ### Before publishing
 
-- The repository is [J2026-dev/auto_backup](https://github.com/J2026-dev/auto_backup). Raw installer and uninstaller links use `main`. Ensure the intended nodes can access the scripts and assets. Before the first stable release, follow the [source installation guide](../README.en.md#before-the-first-release-build-from-source).
+- The repository is [J2026-dev/auto_backup](https://github.com/J2026-dev/auto_backup). Raw installer and uninstaller links use `main`. Ensure the intended nodes can access the scripts and assets. If prebuilt artifacts are unavailable, follow the [source installation guide](../README.en.md#build-from-source).
 - Enable the [Release workflow](../.github/workflows/release.yml) and allow the publishing jobs to write Releases and GHCR packages. After the initial push, make `ghcr.io/j2026-dev/auto_backup` public for anonymous pulls.
 - Source builds default to `dev`, which does not advertise Agent updates. `make docker-build VERSION=v0.1.0` embeds the tag and tags the local image; it does not publish Agent assets.
 
