@@ -1,5 +1,7 @@
 # auto_backup 测试机验收记录
 
+扩展演练：[v0.1.1 跨机 WebDAV 灾备验收](recovery-matrix.md)，含两版业务重建、数据库物理冷备、Linux 元数据、稀疏磁盘镜像及完整仓库读回。
+
 **2026-12-31（UTC）**。演练使用两台独立 Linux amd64 测试机：Ubuntu 22.04 运行 Master，Ubuntu 24.04 运行 Agent。以下结果仅对应本次合成业务数据和专用 WebDAV 仓库，不是对任意生产环境的数据完整性保证。
 
 ## 从备份到业务可用

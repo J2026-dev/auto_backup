@@ -100,6 +100,8 @@ restic -r "$repo" --password-file "$pw" --no-lock ls "$snapshot" &&
   restic -r "$repo" --password-file "$pw" --no-lock restore "$snapshot" --target "$target"
 ```
 
+**稀疏文件：** 如果恢复虚拟磁盘或其他稀疏文件，默认恢复可能按完整逻辑大小分配磁盘。先查看实际版本的 `restic restore --help`；确认支持 `--sparse` 后，可给上面的 `restore` 命令加上该参数，仍恢复到新的空目标。比较恢复前后的 SHA-256、逻辑大小、实际占用，再检查镜像文件系统或业务数据。参见 [v0.1.1 跨机验收](recovery-matrix.md#已确认的限制)。
+
 仅当原仓库确实使用空密码、且实际 restic 支持时，才将上述 `--password-file "$pw"` 换成 `--insecure-no-password`。密码文件丢失不是空密码的证据。找不到仓库时停止，不要执行 `init`、强制解锁或修复。没有正确的解锁材料时，不能指望重新注册 Agent 或重建 Master 解密旧数据。
 
 ## 恢复演练清单
