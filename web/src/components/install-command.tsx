@@ -12,17 +12,20 @@ interface InstallCommandProps {
 }
 
 const GITHUB_RAW_URL =
-  "https://raw.githubusercontent.com/J2026-dev/auto_backup/main/build/install.sh";
+  "https://raw.githubusercontent.com/J2026-dev/auto_backup/v0.1.1/build/install.sh";
 
 function shellQuote(value: string) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function isBaseURL(value: string) {
+function isInstallURL(value: string, kind: "master" | "proxy" | "agent") {
+  if (!/^https?:\/\/[^/]/i.test(value) || /[\s\\#]/.test(value)) return false;
   try {
     const url = new URL(value);
-    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password &&
-      !url.search && !url.hash && !/\s/.test(value);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    const dev = kind === "master" && local && url.protocol === "http:";
+    return (url.protocol === "https:" || dev) && !url.username && !url.password &&
+      (kind === "agent" || !value.includes("?"));
   } catch {
     return false;
   }
@@ -38,14 +41,15 @@ export function InstallCommand({ enrollToken }: InstallCommandProps) {
 
   const server = masterHost.trim().replace(/\/+$/, "");
   const proxy = scriptSource === "github-proxy" ? githubProxy.trim().replace(/\/+$/, "") : "";
-  const script = scriptSource === "master" ? `${server}/install.sh` : proxy ? `${proxy}/${GITHUB_RAW_URL}` : GITHUB_RAW_URL;
+  const script = scriptSource === "master" ? `${server}/install.sh` : GITHUB_RAW_URL;
   const customURL = agentURL.trim();
   const checksum = agentSHA.trim();
-  const valid = isBaseURL(server) && (scriptSource !== "github-proxy" || isBaseURL(proxy)) &&
-    (!customURL || /^(https?:\/\/|file:\/\/\/)\S+$/.test(customURL)) &&
-    (!checksum || /^[0-9a-f]{64}$/i.test(checksum));
+  const valid = isInstallURL(server, "master") &&
+    (scriptSource !== "master" || server.startsWith("https://")) &&
+    (scriptSource !== "github-proxy" || isInstallURL(proxy, "proxy")) &&
+    ((!customURL && !checksum) || (isInstallURL(customURL, "agent") && /^[0-9a-f]{64}$/i.test(checksum)));
   const command = [
-    `curl -fsSL ${shellQuote(script)} | bash -s --`,
+    `curl -fsSL --proto '=https' --proto-redir '=https' ${shellQuote(script)} | bash -s --`,
     `  --server ${shellQuote(server)}`,
     `  --token ${shellQuote(enrollToken)}`,
     ...(proxy ? [`  --github-proxy ${shellQuote(proxy)}`] : []),
@@ -69,8 +73,8 @@ export function InstallCommand({ enrollToken }: InstallCommandProps) {
           {(
             [
               { value: "github", label: "GitHub（推荐）", desc: "直接从 GitHub 下载" },
-              { value: "github-proxy", label: "GitHub + 代理", desc: "通过代理加速，适合国内网络" },
-              { value: "master", label: "Master 服务器", desc: "从 Master 下载脚本" },
+              { value: "github-proxy", label: "GitHub + 代理", desc: "脚本直连 GitHub，仅后续下载使用代理" },
+              { value: "master", label: "Master 服务器", desc: "从自有 HTTPS Master 下载脚本" },
             ] as const
           ).map((option) => (
             <label
@@ -118,10 +122,10 @@ export function InstallCommand({ enrollToken }: InstallCommandProps) {
           id="master-host"
           value={masterHost}
           onChange={(e) => setMasterHost(e.target.value)}
-          placeholder="http://master-ip:8080"
+          placeholder="https://master.example.com"
         />
         <p className="text-xs text-muted-foreground">
-          Agent 将连接此地址与 Master 通信
+          Master 需使用 HTTPS。本机开发可用 HTTP localhost 连接，但下载脚本仍须使用 HTTPS。
         </p>
       </div>
 
@@ -130,11 +134,11 @@ export function InstallCommand({ enrollToken }: InstallCommandProps) {
         <Label htmlFor="agent-url">Agent 二进制地址（可选）</Label>
         <Input id="agent-url" value={agentURL} onChange={(e) => setAgentURL(e.target.value)}
           placeholder={`${server}/download/agent-linux-amd64`} />
-        <Label htmlFor="agent-sha">SHA-256（建议填写）</Label>
+        <Label htmlFor="agent-sha">SHA-256（自定义 Agent 必填）</Label>
         <Input id="agent-sha" value={agentSHA} onChange={(e) => setAgentSHA(e.target.value)} />
       </details>
       <p className="text-xs text-muted-foreground">
-        脚本默认从 GitHub 最新正式版下载 Agent。首发前请选择 Master 服务器，并填写自建二进制地址。仅使用可信的下载源和代理。
+        GitHub 脚本固定为 v0.1.1。代理和自定义 Agent 地址仅支持 HTTPS。请从独立可信渠道获取二进制文件的 64 位十六进制 SHA-256。
       </p>
 
       {/* Generated install command */}

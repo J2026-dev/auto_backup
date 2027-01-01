@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { listAgents, createAgent, deleteAgent, regenerateAgentToken, getInstallToken } from "@/services/agents";
+import { listAgents, createAgent, deleteAgent, regenerateAgentToken } from "@/services/agents";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Plus, Search, MoreHorizontal, RefreshCw, Trash2, ExternalLink, Terminal } from "lucide-react";
+import { Plus, Search, MoreHorizontal, RefreshCw, Trash2, ExternalLink } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { toast } from "sonner";
 import { InstallCommand } from "@/components/install-command";
 import { Link } from "react-router-dom";
 import { safeFormatDate } from "@/lib/date";
@@ -26,8 +27,6 @@ export function NodesPage() {
   const [enrollToken, setEnrollToken] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmConfirmDeleteId] = useState<string | null>(null);
   const [confirmRegenId, setConfirmRegenId] = useState<string | null>(null);
-  const [installCommandAgentId, setInstallCommandAgentId] = useState<string | null>(null);
-  const [showEnrolledConfirm, setShowEnrolledConfirm] = useState(false);
 
   const { data: agents, isLoading } = useQuery({
     queryKey: ["agents"],
@@ -36,9 +35,13 @@ export function NodesPage() {
   });
 
   const createMutation = useMutation({
-    mutationFn: createAgent,
-    onSuccess: (data) => {
-      setEnrollToken(data.enroll_token);
+    // Never return the one-time secret to the React Query mutation cache.
+    mutationFn: async (body: { name: string }) => {
+      const { enroll_token } = await createAgent(body);
+      setEnrollToken(enroll_token);
+    },
+    onError: (error) => toast.error("创建节点失败", { description: error.message }),
+    onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
   });
@@ -52,48 +55,30 @@ export function NodesPage() {
   });
 
   const regenMutation = useMutation({
-    mutationFn: regenerateAgentToken,
-    onSuccess: (data) => {
-      setEnrollToken(data.enroll_token);
+    mutationFn: async (id: string) => {
+      const { enroll_token } = await regenerateAgentToken(id);
+      setEnrollToken(enroll_token);
       setConfirmRegenId(null);
-      setIsAddDrawerOpen(true); // Re-open drawer to show new token
+      setIsAddDrawerOpen(true);
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
     },
+    onError: (error) => toast.error("重新生成失败", { description: error.message }),
   });
 
   const filteredAgents = agents?.filter((a) => a.name.toLowerCase().includes(search.toLowerCase())) || [];
 
   const handleAddNode = (e: React.FormEvent) => {
     e.preventDefault();
-    createMutation.mutate({ name: newNodeName });
+    if (!createMutation.isPending) createMutation.mutate({ name: newNodeName });
   };
 
   const handleDrawerClose = (open: boolean) => {
+    if (createMutation.isPending) return;
     setIsAddDrawerOpen(open);
     if (!open) {
       setEnrollToken(null);
       setNewNodeName("");
-      setInstallCommandAgentId(null);
       createMutation.reset();
-    }
-  };
-
-  const handleShowInstallCommand = async (agentId: string) => {
-    try {
-      const result = await getInstallToken(agentId);
-      if (!result.enrolled) {
-        // Agent not yet enrolled, show install command directly
-        setInstallCommandAgentId(agentId);
-        setEnrollToken(result.enroll_token);
-        setIsAddDrawerOpen(true);
-      } else {
-        // Agent already enrolled, ask for confirmation
-        setInstallCommandAgentId(agentId);
-        setShowEnrolledConfirm(true);
-      }
-    } catch {
-      // If the API call fails, fall back to regen flow
-      setInstallCommandAgentId(agentId);
-      setShowEnrolledConfirm(true);
     }
   };
 
@@ -111,7 +96,7 @@ export function NodesPage() {
             <SheetHeader>
               <SheetTitle>{enrollToken ? "安装指令" : "添加新节点"}</SheetTitle>
               <SheetDescription>
-                {enrollToken ? "在您的服务器上运行以下命令以完成部署。" : "输入节点名称以生成安装 Token。"}
+                {enrollToken ? "注册令牌仅显示一次。请在关闭前复制安装指令并妥善保管，丢失后只能重新生成。" : "输入节点名称以生成安装 Token。"}
               </SheetDescription>
             </SheetHeader>
             <div className="py-6">
@@ -207,9 +192,6 @@ export function NodesPage() {
                         <DropdownMenuItem asChild>
                           <Link to={`/nodes/${agent.id}`}>详情</Link>
                         </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => handleShowInstallCommand(agent.id)}>
-                          <Terminal className="mr-2 h-4 w-4" /> 安装指令
-                        </DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setConfirmRegenId(agent.id)}>
                           <RefreshCw className="mr-2 h-4 w-4" /> 重新生成 Token
                         </DropdownMenuItem>
@@ -237,28 +219,11 @@ export function NodesPage() {
 
       <ConfirmDialog
         open={!!confirmRegenId}
-        onOpenChange={(open) => !open && setConfirmRegenId(null)}
+        onOpenChange={(open) => !open && !regenMutation.isPending && setConfirmRegenId(null)}
         title="确认重新生成 Token？"
-        description="重新生成后，原有的安装 Token 将立即失效。您需要重新部署该节点。"
+        description="注册令牌无法再次查看。重新生成将立即吊销旧注册令牌和 Agent 凭据、断开旧连接，您需要重新部署该节点。"
         confirmText="重新生成"
-        variant="default"
         onConfirm={() => confirmRegenId && regenMutation.mutate(confirmRegenId)}
-        loading={regenMutation.isPending}
-      />
-
-      <ConfirmDialog
-        open={showEnrolledConfirm}
-        onOpenChange={(open) => !open && setShowEnrolledConfirm(false)}
-        title="节点已注册"
-        description="该节点已完成注册，重新部署将使当前运行的 Agent 失效并生成新的安装 Token。是否继续？"
-        confirmText="重新生成并部署"
-        variant="default"
-        onConfirm={() => {
-          if (installCommandAgentId) {
-            regenMutation.mutate(installCommandAgentId);
-            setShowEnrolledConfirm(false);
-          }
-        }}
         loading={regenMutation.isPending}
       />
     </div>

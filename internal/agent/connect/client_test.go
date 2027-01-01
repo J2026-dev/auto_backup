@@ -64,21 +64,20 @@ func TestBackoffSequence(t *testing.T) {
 	}
 }
 
-func TestAgentWebSocketURLNormalizesSchemesAndToken(t *testing.T) {
+func TestAgentWebSocketURLNormalizesSchemesAndStripsQuery(t *testing.T) {
 	tests := []struct {
 		name      string
 		serverURL string
-		token     string
 		want      string
 	}{
-		{name: "ws remains ws", serverURL: "ws://master.example:8080", token: "abc123", want: "ws://master.example:8080/ws/agent?token=abc123"},
-		{name: "http becomes ws", serverURL: "http://master.example", token: "abc123", want: "ws://master.example/ws/agent?token=abc123"},
-		{name: "https becomes wss and keeps base path", serverURL: "https://master.example/base", token: "a b&c", want: "wss://master.example/base/ws/agent?token=a+b%26c"},
+		{name: "ws remains ws", serverURL: "ws://master.example:8080", want: "ws://master.example:8080/ws/agent"},
+		{name: "http becomes ws", serverURL: "http://master.example", want: "ws://master.example/ws/agent"},
+		{name: "https becomes wss and keeps base path", serverURL: "https://master.example/base?token=old&other=1#secret", want: "wss://master.example/base/ws/agent"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := agentWebSocketURL(tt.serverURL, tt.token)
+			got, err := agentWebSocketURL(tt.serverURL)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -91,7 +90,8 @@ func TestClientConnectReadLoopAndSend(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/ws/agent", r.URL.Path)
-		assert.Equal(t, "test-token", r.URL.Query().Get("token"))
+		assert.Empty(t, r.URL.RawQuery)
+		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
 
 		conn, err := upgrader.Upgrade(w, r, nil)
 		require.NoError(t, err)

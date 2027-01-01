@@ -1,10 +1,8 @@
 package storagecheck
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,18 +22,19 @@ type ExecRunner struct{}
 func (ExecRunner) Run(ctx context.Context, configPath string, args ...string) error {
 	commandArgs := append([]string{"--config", configPath}, args...)
 	cmd := exec.CommandContext(ctx, "rclone", commandArgs...)
-	// A large remote can have many directories. Do not buffer ls output or
-	// expose file names to the diagnostics API.
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	// No implicit config overrides, proxies or credential helpers from the
+	// Master's environment. Never return rclone stderr (it can echo secrets).
+	cmd.Env = []string{}
+	for _, name := range []string{"PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		if value, ok := os.LookupEnv(name); ok {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+	}
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if stderr.Len() == 0 {
-			return err
-		}
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		return errors.New("rclone connection check failed")
 	}
 	return nil
 }
@@ -83,7 +82,11 @@ func (s *Service) Test(ctx context.Context, request Request) Result {
 }
 
 func (s *Service) check(ctx context.Context, request Request) error {
-	if err := validateTestMode(request); err != nil {
+	if err := ValidateRequest(request); err != nil {
+		return err
+	}
+	host, err := probeHost(request)
+	if err != nil {
 		return err
 	}
 	contents, err := rcloneconfig.Render(request.RcloneType, request.RcloneConfig, false)
@@ -103,6 +106,13 @@ func (s *Service) check(ctx context.Context, request Request) error {
 	runCtx, cancel := context.WithTimeout(ctx, s.timeout())
 	defer cancel()
 	runner := s.runner()
+	if checker, ok := runner.(interface {
+		checkHost(context.Context, string) error
+	}); ok && host != "" {
+		if err := checker.checkHost(runCtx, host); err != nil {
+			return err
+		}
+	}
 	if err := runner.Run(runCtx, configPath, "lsd", rcloneTestTarget(request)); err != nil {
 		return err
 	}

@@ -44,7 +44,7 @@ func TestServiceRunsRcloneWithTempConfigAndRedactsSecrets(t *testing.T) {
 			"provider":          "Cloudflare",
 			"access_key_id":     "AKID123",
 			"secret_access_key": "SECRET456",
-			"token":             "token-123",
+			"session_token":     "token-123",
 		},
 	})
 
@@ -59,23 +59,11 @@ func TestServiceRunsRcloneWithTempConfigAndRedactsSecrets(t *testing.T) {
 }
 
 func TestServiceRedactsSensitiveKeyPatternsFromRunnerError(t *testing.T) {
-	runner := &fakeRunner{err: errors.New("api-key-value private-key-value key-pem-value")}
-	service := NewService(runner)
-
-	result := service.Test(context.Background(), Request{
-		RcloneType: "s3",
-		RcloneConfig: map[string]string{
-			"api_key":     "api-key-value",
-			"private_key": "private-key-value",
-			"key_pem":     "key-pem-value",
-		},
+	// Exercise the redactor independently of the narrower probe allowlist.
+	message := NewService(nil).redactError(errors.New("api-key-value private-key-value key-pem-value"), Request{
+		RcloneConfig: map[string]string{"api_key": "api-key-value", "private_key": "private-key-value", "key_pem": "key-pem-value"},
 	})
-
-	assert.False(t, result.OK)
-	assert.Contains(t, result.Error, "[redacted]")
-	assert.NotContains(t, result.Error, "api-key-value")
-	assert.NotContains(t, result.Error, "private-key-value")
-	assert.NotContains(t, result.Error, "key-pem-value")
+	assert.Equal(t, "[redacted] [redacted] [redacted]", message)
 }
 
 func TestServiceRejectsUnsafeRcloneConfigKeysAndValues(t *testing.T) {
@@ -211,8 +199,8 @@ func TestServiceRedactsOverlappingSecretsByLongestFirst(t *testing.T) {
 	result := service.Test(context.Background(), Request{
 		RcloneType: "s3",
 		RcloneConfig: map[string]string{
-			"token":   "abc",
-			"api_key": "abcdef",
+			"session_token":     "abc",
+			"secret_access_key": "abcdef",
 		},
 	})
 
@@ -372,4 +360,36 @@ func revealRcloneObscuredForTest(t *testing.T, value string) string {
 	revealed, err := rcloneobscure.RevealPass(value)
 	require.NoError(t, err)
 	return revealed
+}
+
+func TestConnectionTestRejectsDisallowedTargetsAndOptionsBeforeRunner(t *testing.T) {
+	runner := &fakeRunner{}
+	service := NewService(runner)
+	for _, request := range []Request{
+		{RcloneType: "local"}, {RcloneType: "alias"},
+		{RcloneType: "s3", RcloneConfig: map[string]string{"endpoint": "http://169.254.169.254"}},
+		{RcloneType: "s3", RcloneConfig: map[string]string{"endpoint": "https://user:key@minio"}},
+		{RcloneType: "s3", RcloneConfig: map[string]string{"endpoint": "minio:65536"}},
+		{RcloneType: "s3", RcloneConfig: map[string]string{"bucket": "bucket/dir"}},
+		{RcloneType: "s3", RcloneConfig: map[string]string{"env_auth": "true"}},
+		{RcloneType: "sftp", RcloneConfig: map[string]string{"host": "localhost", "pass": "value"}},
+		{RcloneType: "sftp", RcloneConfig: map[string]string{"host": "files", "port": "0", "pass": "value"}},
+		{RcloneType: "sftp", RcloneConfig: map[string]string{"host": "files", "ssh": "external", "pass": "value"}},
+		{RcloneType: "webdav", RcloneConfig: map[string]string{"url": "https://[::1]/dav/"}},
+		{RcloneType: "webdav", RcloneConfig: map[string]string{"url": "https://dav.lan/", "auth_redirect": "true"}},
+		{RcloneType: "webdav", RcloneConfig: map[string]string{"url": "https://dav.lan/", "bearer_token_command": "external"}},
+	} {
+		require.Error(t, ValidateTestRequest(request))
+		require.False(t, service.Test(t.Context(), request).OK)
+	}
+	require.Zero(t, runner.calls)
+	for _, request := range []Request{
+		{RcloneType: "s3", RcloneConfig: map[string]string{"endpoint": "minio:9000", "provider": "Minio", "force_path_style": "true"}},
+		{RcloneType: "sftp", RcloneConfig: map[string]string{"host": "192.168.1.8", "port": "2222", "pass": "password"}},
+		{RcloneType: "webdav", RcloneConfig: map[string]string{"url": "http://[fd00::1]:8080/dav/", "bearer_token": "token"}},
+	} {
+		require.NoError(t, ValidateTestRequest(request))
+		require.True(t, service.Test(t.Context(), request).OK)
+	}
+	require.Equal(t, 3, runner.calls)
 }

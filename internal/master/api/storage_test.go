@@ -604,7 +604,7 @@ func TestUpdateStorageConfigRejectsUnsafeRcloneConfig(t *testing.T) {
 	assert.NotContains(t, plaintext, "bad=key")
 }
 
-func TestUpdateStorageConfigRoundTripPreservesRedactedSecrets(t *testing.T) {
+func TestUpdateStorageConfigRoundTripRejectsEndpointChange(t *testing.T) {
 	setup := setupTestConfigAPI(t)
 	created := createStorageConfig(t, setup.router, "Cloudflare R2", map[string]any{
 		"provider":          "Cloudflare",
@@ -624,7 +624,7 @@ func TestUpdateStorageConfigRoundTripPreservesRedactedSecrets(t *testing.T) {
 		"rclone_config": roundTrippedConfig,
 	})
 
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
 	var stored db.StorageConfig
 	require.NoError(t, setup.database.DB.First(&stored, "id = ?", id).Error)
@@ -632,7 +632,7 @@ func TestUpdateStorageConfigRoundTripPreservesRedactedSecrets(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, plaintext, "AKID123")
 	assert.Contains(t, plaintext, "SECRET456")
-	assert.Contains(t, plaintext, "https://new.example.com")
+	assert.Contains(t, plaintext, "https://old.example.com")
 	assert.NotContains(t, plaintext, redactedSecretValue)
 }
 
@@ -978,4 +978,75 @@ func TestStaleStorageEditDoesNotResurrectOrReplaceCredentials(t *testing.T) {
 	require.NoError(t, s.database.DB.Delete(&row).Error)
 	_, err = h.saveStorageUpdate(row, true)
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+func TestStorageCredentialScopeForUpdateAndDraft(t *testing.T) {
+	for _, tc := range []struct {
+		kind              string
+		original, changes map[string]any
+	}{
+		{"s3", map[string]any{"provider": "Minio", "endpoint": "https://minio:9000", "region": "us-east-1", "bucket": "backups", "access_key_id": "old-id", "secret_access_key": "old-secret"},
+			map[string]any{"provider": "AWS", "endpoint": "http://minio:9000", "region": "eu-west-1", "bucket": "another", "access_key_id": "other-id", "ENDPOINT": "https://minio:9001", "force_path_style": "true"}},
+		{"sftp", map[string]any{"host": "files", "user": "backup", "port": "2222", "pass": "old-secret"},
+			map[string]any{"host": "different", "port": "22", "user": "other", "ssh": "external"}},
+		{"webdav", map[string]any{"url": "https://cloud/dav/", "vendor": "other", "user": "ops", "pass": "old-secret"},
+			map[string]any{"user": "other", "vendor": "nextcloud", "url": "https://cloud:8443/dav/", "auth_redirect": "true"}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			setup := setupTestConfigAPI(t)
+			tester := &fakeStorageTester{}
+			handler := NewConfigHandler(setup.database)
+			handler.StorageTester = tester
+			router := gin.New()
+			RegisterStorageRoutes(router.Group("/api"), handler)
+			w := postAnyJSON(t, router, "/api/storage", map[string]any{"name": "remote", "rclone_type": tc.kind, "rclone_config": tc.original})
+			require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+			created := parseJSON(t, w)
+			masked := requireMap(t, created["rclone_config"])
+			id := created["id"].(string)
+			path := "/api/storage/" + id
+			var before db.StorageConfig
+			require.NoError(t, setup.database.DB.First(&before, "id = ?", id).Error)
+			for key, value := range tc.changes {
+				draft := cloneJSONMap(masked)
+				draft[key] = value
+				body := map[string]any{"rclone_config": draft}
+				w = postAnyJSON(t, router, path+"/test", body)
+				require.Equal(t, http.StatusBadRequest, w.Code, key)
+				assert.NotContains(t, w.Body.String(), "old-secret")
+				w = putJSON(t, router, path, body)
+				require.Equal(t, http.StatusBadRequest, w.Code, key)
+			}
+			require.Empty(t, tester.requests)
+			var after db.StorageConfig
+			require.NoError(t, setup.database.DB.First(&after, "id = ?", id).Error)
+			require.Equal(t, before.RcloneConfig, after.RcloneConfig)
+			body := map[string]any{"rclone_config": masked}
+			require.Equal(t, http.StatusOK, putJSON(t, router, path, body).Code)
+			require.Equal(t, http.StatusOK, postAnyJSON(t, router, path+"/test", body).Code)
+			require.Len(t, tester.requests, 1)
+			for k, v := range tc.original {
+				assert.Equal(t, v, tester.requests[0].RcloneConfig[k])
+			}
+		})
+	}
+}
+
+func TestStorageTestRejectsDisallowedTargetsBeforeTester(t *testing.T) {
+	setup := setupTestConfigAPI(t)
+	tester := &fakeStorageTester{}
+	handler := NewConfigHandler(setup.database)
+	handler.StorageTester = tester
+	router := gin.New()
+	RegisterStorageRoutes(router.Group("/api"), handler)
+	body := map[string]any{"name": "local", "rclone_type": "webdav", "rclone_config": map[string]any{"url": "http://localhost:8080/dav/"}}
+	w := postAnyJSON(t, router, "/api/storage/test", body)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	// An Agent may have a local remote. That is not permission to probe the Master's localhost.
+	w = postAnyJSON(t, router, "/api/storage", body)
+	require.Equal(t, http.StatusCreated, w.Code)
+	id := parseJSON(t, w)["id"].(string)
+	w = postAnyJSON(t, router, "/api/storage/"+id+"/test", nil)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Empty(t, tester.requests)
 }

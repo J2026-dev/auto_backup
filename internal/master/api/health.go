@@ -30,7 +30,6 @@ func NewHealthHandler(database *db.Database, agents AgentStatusProvider) *Health
 func RegisterHealthRoutes(r *gin.Engine, h *HealthHandler) {
 	r.GET("/health", h.Health)
 	r.GET("/ready", h.Ready)
-	r.GET("/metrics", h.Metrics)
 }
 
 func (h *HealthHandler) Health(c *gin.Context) {

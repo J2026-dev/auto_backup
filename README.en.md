@@ -68,7 +68,7 @@ docker compose up -d auto_backup
 Default image:
 
 ```text
-ghcr.io/j2026-dev/auto_backup:latest
+ghcr.io/j2026-dev/auto_backup:v0.1.1
 ```
 
 If your servers cannot reach GHCR or GitHub Releases, [build from source](#build-from-source).
@@ -82,20 +82,25 @@ data/
 └── rollback/
 ```
 
-Alternatively, pin the image to a release with Docker. This example uses [v0.1.0](https://github.com/J2026-dev/auto_backup/releases/tag/v0.1.0):
+Alternatively, pin the image to a release with Docker. This example uses [v0.1.1](https://github.com/J2026-dev/auto_backup/releases/tag/v0.1.1):
 
 ```bash
 docker run -d \
   --name auto_backup \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v "$(pwd)/data:/data" \
   --restart unless-stopped \
-  ghcr.io/j2026-dev/auto_backup:v0.1.0
+  ghcr.io/j2026-dev/auto_backup:v0.1.1
 ```
 
-Initialize the administrator account on first Web UI access.
+On first access, retrieve the bootstrap token on the Master host and enter it on the setup screen. Choose an administrator password of 12–72 UTF-8 bytes.
 
-> For production, use a fixed version tag and expose the Master through HTTPS/WSS. `http://` examples are for local or trusted LAN testing.
+```bash
+docker exec auto_backup cat /data/bootstrap.token
+# Source installation: cat ./data/bootstrap.token
+```
+
+Do not share the token. It is not exported; the Master removes it after setup. The host port is bound to loopback by default. For remote Agents and browsers, [configure an HTTPS/WSS reverse proxy](docs/release.md#upgrade-en).
 
 ### 2. Add A Node And Install The Agent
 
@@ -108,7 +113,7 @@ Create a node from **Nodes** in the Web UI. The Master generates a one-time enro
 Master-hosted example:
 
 ```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+curl -fsSL --proto '=https' --proto-redir '=https' https://MASTER_HOST/install.sh | bash -s -- \
   --server https://MASTER_HOST \
   --token ek_xxxxxxxxxxxxxxxxxxxxxxxx
 ```
@@ -116,7 +121,7 @@ curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
 GitHub proxy example:
 
 ```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+curl -fsSL --proto '=https' --proto-redir '=https' https://MASTER_HOST/install.sh | bash -s -- \
   --server https://MASTER_HOST \
   --token ek_xxxxxxxxxxxxxxxxxxxxxxxx \
   --github-proxy https://gh-proxy.example.com
@@ -129,7 +134,7 @@ All three script sources default to the latest stable Agent and `checksums.txt` 
 ### 3. Uninstall The Agent
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/J2026-dev/auto_backup/main/build/uninstall.sh | bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/J2026-dev/auto_backup/v0.1.1/build/uninstall.sh | bash
 ```
 
 This stops and removes only the new `auto_backup-agent` service and executable. It preserves configuration, logs, `restic`, and `rclone`. Protect or dispose of retained credentials separately when retiring the node. **Do not uninstall to upgrade.** The installer refuses to overwrite an existing `agent.yaml`. For manual upgrades, verify the new binary for your architecture, stop the service, replace `/usr/local/bin/auto_backup-agent` in place and restart it.
@@ -147,7 +152,7 @@ arch=amd64  # Choose amd64 or arm64 for the target Agent
 GOOS=linux GOARCH="$arch" make build-agent
 install -m 0644 bin/auto_backup-agent "./data/downloads/agent-linux-$arch"
 sha256sum "./data/downloads/agent-linux-$arch"
-./bin/auto_backup-master --data-dir ./data --addr :8080
+./bin/auto_backup-master --data-dir ./data --addr 127.0.0.1:8080
 ```
 
 For Docker, skip `make build-master` and replace the last line with `make docker-build && docker compose up -d --pull never auto_backup` to build and run the Master locally with the same `./data:/data` mount. The `downloads` directory serves public Agent binaries only. Keep configuration, keys and backups out of it.
@@ -155,7 +160,7 @@ For Docker, skip `make build-master` and replace the last line with `make docker
 Initialize the administrator in the Web UI and add a node. Select **Master 服务器** (Master) and expand **源码安装 / 自定义 Agent 下载**. Enter `https://MASTER_HOST/download/agent-linux-amd64` (adjust the architecture) and the SHA-256 printed above. Replace `MASTER_HOST` with a Master address reachable from the new node. Run the generated command there as root, for example:
 
 ```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+curl -fsSL --proto '=https' --proto-redir '=https' https://MASTER_HOST/install.sh | bash -s -- \
   --server https://MASTER_HOST --token 'ek_REPLACE_ME' \
   --agent-url https://MASTER_HOST/download/agent-linux-amd64 \
   --agent-sha256 'REPLACE_WITH_THE_64_HEX_DIGITS_FROM_SHA256SUM'
@@ -203,7 +208,7 @@ Design rules:
 ## Security And Trust Boundary
 
 - Expose the Master over HTTPS/WSS in production.
-- One-time `ek_` enrollment tokens are exchanged for long-lived Agent tokens.
+- An `ek_` enrollment token is shown only when created or regenerated and is exchanged for a long-lived Agent token. Regenerating it disconnects the old Agent; routine upgrades do not require re-enrollment.
 - Admin passwords are stored as bcrypt hashes.
 - Storage credentials, restic passwords, and notification secrets are encrypted in the Master database.
 - Keep `/data/master.key` safe; it is required to decrypt Master-side secrets.
@@ -221,7 +226,7 @@ Use **Import data** to upload a trusted ZIP (up to 100 MiB compressed and 1 GiB 
 ## Operational Commands
 
 ```bash
-# Pull the latest Master image and restart
+# After updating the pinned image tag in docker-compose.yml, pull and restart
 docker compose pull auto_backup
 docker compose up -d auto_backup
 

@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	htmltemplate "html/template"
+	"io"
 	"mime"
 	"net"
 	"net/mail"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"text/template"
 	"time"
+
+	"github.com/J2026-dev/auto_backup/internal/master/storagecheck/target"
 )
 
 const (
@@ -149,11 +153,11 @@ func (n *EmailNotifier) renderMessage(msg NotifyMessage) ([]byte, error) {
 		Timestamp: timestamp.UTC().Format(time.RFC3339),
 	}
 
-	subject, err := renderEmailTemplate("subject", n.config.SubjectTemplate, data)
+	subject, err := renderEmailTemplate("subject", n.config.SubjectTemplate, data, false)
 	if err != nil {
 		return nil, err
 	}
-	body, err := renderEmailTemplate("body", n.config.BodyTemplate, data)
+	body, err := renderEmailTemplate("body", n.config.BodyTemplate, data, n.config.BodyFormat == emailBodyFormatHTML)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +221,7 @@ func ValidateEmailConfig(config EmailConfig) error {
 	if strings.TrimSpace(config.SMTPHost) == "" {
 		return errors.New("email smtp_host is required")
 	}
-	if strings.ContainsAny(config.SMTPHost, "\r\n") {
+	if !target.ValidHost(config.SMTPHost) {
 		return errors.New("email smtp_host is invalid")
 	}
 	if config.SMTPPort <= 0 || config.SMTPPort > 65535 {
@@ -227,6 +231,9 @@ func ValidateEmailConfig(config EmailConfig) error {
 	case emailSecurityNone, emailSecuritySTARTTLS, emailSecurityTLS:
 	default:
 		return errors.New("email smtp_security must be none, starttls, or tls")
+	}
+	if config.SMTPPassword == "[redacted]" {
+		return errors.New("re-enter smtp_password")
 	}
 	if strings.TrimSpace(config.SMTPUsername) == "" && strings.TrimSpace(config.SMTPPassword) != "" {
 		return errors.New("email smtp_username is required when smtp_password is set")
@@ -251,7 +258,7 @@ func ValidateEmailConfig(config EmailConfig) error {
 	if _, err := template.New("subject").Parse(config.SubjectTemplate); err != nil {
 		return fmt.Errorf("email subject_template is invalid: %w", err)
 	}
-	if _, err := template.New("body").Parse(config.BodyTemplate); err != nil {
+	if _, err := parseEmailTemplate("body", config.BodyTemplate, config.BodyFormat == emailBodyFormatHTML); err != nil {
 		return fmt.Errorf("email body_template is invalid: %w", err)
 	}
 	switch config.BodyFormat {
@@ -290,8 +297,15 @@ func normalizeEmailList(values []string) []string {
 	return next
 }
 
-func renderEmailTemplate(name, source string, data emailTemplateData) (string, error) {
-	tpl, err := template.New(name).Parse(source)
+func parseEmailTemplate(name, source string, isHTML bool) (interface{ Execute(io.Writer, any) error }, error) {
+	if isHTML {
+		return htmltemplate.New(name).Parse(source)
+	}
+	return template.New(name).Parse(source)
+}
+
+func renderEmailTemplate(name, source string, data emailTemplateData, isHTML bool) (string, error) {
+	tpl, err := parseEmailTemplate(name, source, isHTML)
 	if err != nil {
 		return "", err
 	}
@@ -345,7 +359,7 @@ func emailContentType(format string) string {
 }
 
 func defaultEmailDialer(ctx context.Context, network, address string, timeout time.Duration, tlsConfig *tls.Config) (*smtp.Client, error) {
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := notificationDialer(timeout)
 	conn, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err

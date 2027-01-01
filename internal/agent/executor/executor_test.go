@@ -574,21 +574,29 @@ func (r *plainRecordingRunner) RunMaintenance(context.Context, MaintenanceOp) (s
 	return "", nil
 }
 
-func TestRunMaintenanceJobPruneUsesIndependentCtx(t *testing.T) {
-	runner := &recordingRunner{maintOut: "pruned"}
-	executor := &Executor{restic: runner}
+func TestCancelledMaintenanceDoesNotStartPrune(t *testing.T) {
+	runner := &recordingRunner{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-
-	result := executor.RunMaintenanceJob(ctx, OpPrune)
-
-	if result.Status != "success" {
-		t.Fatalf("status = %q, want success (err=%q)", result.Status, result.ErrorLog)
+	result := (&Executor{restic: runner}).RunMaintenanceJob(ctx, OpPrune)
+	if result.Status != "failed" || len(runner.calls) != 0 {
+		t.Fatalf("unexpected maintenance: %+v, %v", result, runner.calls)
 	}
-	for _, c := range runner.calls {
-		if c == "maint:prune:cancelled" {
-			t.Fatal("prune received cancelled ctx; must use independent ctx")
-		}
+}
+
+func TestPolicyRevocationStopsProtectedCleanup(t *testing.T) {
+	parent, revoke := WithPolicyLifetime(context.Background())
+	defer revoke()
+	task, cancel := context.WithCancel(parent)
+	cleanup, stop := cleanupContext(task)
+	defer stop()
+	cancel()
+	if cleanup.Err() != nil {
+		t.Fatal("ordinary cancel interrupted cleanup")
+	}
+	revoke()
+	if cleanup.Err() != context.Canceled {
+		t.Fatal("revocation did not cancel cleanup")
 	}
 }
 

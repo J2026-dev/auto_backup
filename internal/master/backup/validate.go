@@ -18,6 +18,8 @@ import (
 const (
 	MaxImportSize         = 100 << 20 // 100 MB
 	maxExpandedImportSize = 1 << 30
+	maxImportEntries      = 10000
+	maxImportPaths        = 20000
 	masterKeySize         = 32
 )
 
@@ -70,15 +72,6 @@ func ValidateBackupFile(path string, maxSize int64) (ValidationResult, error) {
 }
 
 func validateInTemp(reader *zip.Reader) ValidationResult {
-	// Bound upload expansion separately from the HTTP size limit. Local rollback
-	// archives can be larger and are not subject to the upload limits.
-	remaining := uint64(maxExpandedImportSize)
-	for _, f := range reader.File {
-		if f.UncompressedSize64 > remaining {
-			return invalidBackup(fmt.Errorf("备份解压后超过大小限制 %d 字节", maxExpandedImportSize))
-		}
-		remaining -= f.UncompressedSize64
-	}
 	dir, err := os.MkdirTemp("", "auto_backup-validate-*")
 	if err != nil {
 		return invalidBackup(err)
@@ -93,16 +86,43 @@ func validateInTemp(reader *zip.Reader) ValidationResult {
 
 func reservedName(name string) bool {
 	root, _, _ := strings.Cut(strings.ToLower(name), "/")
-	return root == "rollback" || root == "backup.zip" || root == ".import-staging.zip" || strings.HasPrefix(root, ".import-staging.zip-")
+	return root == "bootstrap.token" || strings.HasPrefix(root, ".bootstrap-") || root == "rollback" || root == "backup.zip" || root == ".import-staging.zip" || strings.HasPrefix(root, ".import-staging.zip-")
 }
 
 // Upload validation and startup restore must accept the same paths and payloads.
 // Always extract into a private, empty directory, never over live data.
 func unpackBackup(reader *zip.Reader, dir string) ([]string, error) {
+	if len(reader.File) > maxImportEntries {
+		return nil, fmt.Errorf("备份条目超过限制 %d", maxImportEntries)
+	}
+	remaining := uint64(maxExpandedImportSize)
+	paths := make(map[string]struct{})
 	files := make([]string, 0, len(reader.File))
 	seen := make(map[string]bool)
 	for _, f := range reader.File {
+		if f.UncompressedSize64 > remaining {
+			return nil, fmt.Errorf("备份解压后超过大小限制 %d 字节", maxExpandedImportSize)
+		}
+		remaining -= f.UncompressedSize64
 		name := strings.TrimSuffix(f.Name, "/")
+		if len(name) > 4096 || strings.Count(name, "/") > 64 {
+			return nil, fmt.Errorf("backup path too deep or long")
+		}
+		// Count implicit directories as well as explicit entries before writing anything.
+		for prefix := name; prefix != ""; {
+			if _, ok := paths[prefix]; ok {
+				break
+			}
+			paths[prefix] = struct{}{}
+			if len(paths) > maxImportPaths {
+				return nil, fmt.Errorf("too many restored paths")
+			}
+			slash := strings.LastIndexByte(prefix, '/')
+			if slash < 0 {
+				break
+			}
+			prefix = prefix[:slash]
+		}
 		if name == "." || !fs.ValidPath(name) || !filepath.IsLocal(name) || strings.ContainsAny(name, `\:`) {
 			return nil, fmt.Errorf("unsafe zip entry path %q", f.Name)
 		}

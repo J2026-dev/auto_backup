@@ -128,3 +128,28 @@ func TestValidateBackupZip_BoundsTotalExpansion(t *testing.T) {
 	require.False(t, result.Valid)
 	require.Contains(t, result.Errors[0], "解压")
 }
+
+func TestStartupImportLimitsBeforeLiveDataChanges(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "existing")
+	require.NoError(t, os.WriteFile(marker, []byte("intact"), 0600))
+	file, err := os.Create(filepath.Join(dir, "backup.zip"))
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate(MaxImportSize+1))
+	require.NoError(t, file.Close())
+	restored, err := CheckAndRestore(dir)
+	require.ErrorContains(t, err, "exceeds")
+	require.False(t, restored)
+	require.FileExists(t, marker)
+	for _, r := range []*zip.Reader{
+		{File: make([]*zip.File, maxImportEntries+1)},
+		{File: []*zip.File{{FileHeader: zip.FileHeader{Name: "large", UncompressedSize64: maxExpandedImportSize + 1}}}},
+	} {
+		files, err := unpackBackup(r, dir)
+		require.Error(t, err)
+		require.Nil(t, files)
+	}
+	require.NoFileExists(t, filepath.Join(dir, "large"))
+	require.True(t, reservedName("bootstrap.token"))
+	require.True(t, reservedName(".bootstrap-tmp"))
+}

@@ -1,6 +1,8 @@
 package build
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,25 +31,44 @@ func TestInstallerDownload(t *testing.T) {
 id() { echo 0; }
 uname() { if [[ $1 == -m ]]; then echo aarch64; else echo Linux; fi; }
 curl() {
-    local url out
+    [[ "$1" == -q ]] || return 1
+    local url out protocols= redirects= limit= globoff=
     while (($#)); do
         case "$1" in
             -o) out=$2; shift ;;
+            --proto) protocols=$2; shift ;;
+            --proto-redir) redirects=$2; shift ;;
+            --max-redirs) limit=$2; shift ;;
+            --globoff) globoff=1 ;;
             -*) ;;
             *) url=$1 ;;
         esac
         shift
     done
+    [[ $redirects == '=https' && $limit == 5 && $globoff == 1 ]] || return 1
+    if [[ $url == http://* ]]; then
+        [[ $protocols == '=http,https' ]] || return 1
+    else
+        [[ $protocols == '=https' ]] || return 1
+    fi
     echo "$url" >> requests
     case "$url" in
-        */checksums.txt) sha256sum auto_backup-agent-linux-arm64 > "$out" ;;
+        */checksums.txt)
+            [[ $CASE != unavailable ]] || return 1
+            sha256sum auto_backup-agent-linux-arm64 > "$out"
+            if [[ $CASE == duplicate ]]; then sha256sum auto_backup-agent-linux-arm64 >> "$out"; fi ;;
         *) cp auto_backup-agent-linux-arm64 "$out"
            if [[ $CASE == corrupt ]]; then echo bad >> "$out"; fi ;;
     esac
 }
 `
-	const base = "https://proxy.test/https://github.com/J2026-dev/auto_backup/releases/latest/download/"
-	const downloads = base + "checksums.txt\n" + base + "auto_backup-agent-linux-arm64\n"
+	const agent = "#!/bin/sh\n[ \"$1\" = --help ] && touch validated\n"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(agent)))
+	const base = "https://github.com/J2026-dev/auto_backup/releases/latest/download/"
+	const sums = base + "checksums.txt\n"
+	const binary = "https://proxy.test/" + base + "auto_backup-agent-linux-arm64\n"
+	const downloads = sums + binary
+	const custom = "https://mirror.test/agent?version=1"
 	for _, tc := range []struct {
 		name, requests string
 		args           []string
@@ -55,14 +76,30 @@ curl() {
 	}{
 		{"release", downloads, nil, ""},
 		{"corrupt", downloads, nil, "FAILED"},
-		{"custom", "file:///opt/agent\n", []string{"--agent-url", "file:///opt/agent"}, ""},
+		{"unavailable", sums, nil, "Cannot fetch"},
+		{"duplicate", sums, nil, "duplicate"},
+		{"pinnedRelease", binary, []string{"--agent-sha256", digest}, ""},
+		{"custom", custom + "\n", []string{"--agent-url", custom, "--agent-sha256", digest}, ""},
+		{"customMismatch", custom + "\n", []string{"--agent-url", custom, "--agent-sha256", strings.Repeat("a", 64)}, "FAILED"},
+		{"missingDigest", "", []string{"--agent-url", custom}, "--agent-sha256"},
+		{"invalidDigest", "", []string{"--agent-url", custom, "--agent-sha256", strings.Repeat("g", 64)}, "--agent-sha256"},
+		{"file", "", []string{"--agent-url", "file:///opt/agent", "--agent-sha256", digest}, "--agent-url"},
+		{"http", "", []string{"--agent-url", "http://127.0.0.1.test/a", "--agent-sha256", digest}, "--agent-url"},
+		{"userinfo", "", []string{"--agent-url", "https://user@host/a", "--agent-sha256", digest}, "--agent-url"},
+		{"local", "http://127.0.0.1:8080/a\n", []string{"--server", "http://localhost:8080", "--agent-url", "http://127.0.0.1:8080/a", "--agent-sha256", digest}, ""},
+		{"localProxy", sums + "http://[::1]:8080/gh/" + base + "auto_backup-agent-linux-arm64\n", []string{"--github-proxy", "http://[::1]:8080/gh/"}, ""},
+		{"httpServer", "", []string{"--server", "http://master.test"}, "--server"},
+		{"httpProxy", "", []string{"--github-proxy", "http://proxy.test"}, "--github-proxy"},
+		{"proxyUser", "", []string{"--github-proxy", "https://user@proxy.test"}, "--github-proxy"},
+		{"proxyQuery", "", []string{"--github-proxy", "https://proxy.test/a?next="}, "--github-proxy"},
+		{"proxyPath", "", []string{"--github-proxy", "https://proxy.test/x/../y"}, "--github-proxy"},
 		{"existing", "", nil, "Existing"},
 		{"legacy", "", nil, "Existing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for name, content := range map[string]string{
-				"requests": "", "auto_backup-agent-linux-arm64": "#!/bin/sh\n[ \"$1\" = --help ] && touch validated\n",
+				"requests": "", "auto_backup-agent-linux-arm64": agent,
 			} {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
 					t.Fatal(err)

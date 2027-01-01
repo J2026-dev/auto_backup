@@ -38,6 +38,7 @@ func TestWebhookNotifierSendPostsNotifyMessage(t *testing.T) {
 			"X-Custom":      "value",
 		},
 	})
+	wh.client.Transport = server.Client().Transport
 	ts := time.Date(2026, 5, 18, 3, 0, 15, 0, time.UTC)
 
 	err := wh.Send(context.Background(), NotifyMessage{
@@ -67,6 +68,7 @@ func TestWebhookNotifierSendReturnsNon2xxErrorWithResponseText(t *testing.T) {
 	defer server.Close()
 
 	wh := NewWebhookNotifier(WebhookConfig{URL: server.URL})
+	wh.client.Transport = server.Client().Transport
 
 	err := wh.Send(context.Background(), NotifyMessage{Title: "Test", Timestamp: time.Now()})
 
@@ -88,6 +90,7 @@ func TestWebhookNotifierNon2xxErrorDoesNotLeakEchoedSecrets(t *testing.T) {
 			"Authorization": "Bearer header-secret",
 		},
 	})
+	wh.client.Transport = server.Client().Transport
 
 	err := wh.Send(context.Background(), NotifyMessage{Title: "Test", Timestamp: time.Now()})
 
@@ -114,27 +117,37 @@ func TestWebhookNotifierSendReturnsContextError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "hooks.example.test")
 }
 
-func TestWebhookNotifierFallsBackToDockerHostForLocalhost(t *testing.T) {
-	receivedHosts := make([]string, 0, 2)
-	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		receivedHosts = append(receivedHosts, req.URL.Host)
-		if strings.HasPrefix(req.URL.Host, "localhost:") {
-			return nil, errors.New("connection refused")
-		}
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Body:       io.NopCloser(strings.NewReader("")),
-			Header:     make(http.Header),
-			Request:    req,
-		}, nil
-	})
+func TestWebhookNotifierNeverRetriesLocalhostAsAnotherHost(t *testing.T) {
+	var receivedHosts []string
 	wh := NewWebhookNotifier(WebhookConfig{URL: "http://localhost:9999/notify"})
-	wh.client = &http.Client{Transport: transport}
+	wh.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		receivedHosts = append(receivedHosts, req.URL.Host)
+		return nil, errors.New("connection refused")
+	})
+	require.Error(t, wh.Send(context.Background(), NotifyMessage{}))
+	assert.Equal(t, []string{"localhost:9999"}, receivedHosts)
+}
 
-	err := wh.Send(context.Background(), NotifyMessage{Title: "Test", Timestamp: time.Now()})
-
-	require.NoError(t, err)
-	assert.Equal(t, []string{"localhost:9999", "host.docker.internal:9999"}, receivedHosts)
+func TestHTTPNotificationsDoNotFollowRedirects(t *testing.T) {
+	wh := NewWebhookNotifier(WebhookConfig{URL: "https://hooks.example.test/send", Headers: map[string]string{"X-Custom": "secret"}})
+	tg := NewTelegramNotifier(TelegramConfig{BotToken: "secret", ChatID: "chat"})
+	for _, tc := range []struct {
+		sender Notifier
+		client *http.Client
+	}{{wh, wh.client}, {tg, tg.client}} {
+		t.Run(tc.sender.Type(), func(t *testing.T) {
+			calls := 0
+			tc.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{"Location": {"https://other.example.test/"}}, Request: req}, nil
+			})
+			err := tc.sender.Send(t.Context(), NotifyMessage{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "307")
+			assert.NotContains(t, err.Error(), "secret")
+			assert.Equal(t, 1, calls)
+		})
+	}
 }
 
 func TestWebhookNotifierSendErrorDoesNotLeakSecretURL(t *testing.T) {

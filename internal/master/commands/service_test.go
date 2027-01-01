@@ -1331,3 +1331,74 @@ func TestPolicyAckAtomicWithPolicyVersion(t *testing.T) {
 	require.True(t, synced.Synced)
 	require.True(t, p.UpdatedAt.Equal(synced.UpdatedAt))
 }
+
+func TestBackupAdmissionAndDeadlineBeforeScanner(t *testing.T) {
+	database := setupCommandTestDB(t)
+	service := NewService(database, nil)
+	now := time.Date(2026, 5, 20, 10, 0, 0, 0, time.UTC)
+	service.Now = func() time.Time { return now }
+	command := createCommandForTest(t, service, "a", protocol.TypeBackupNow)
+	result := protocol.TaskResultPayload{AgentID: "a", TaskType: "backup", Status: TaskStatusSuccess}
+	require.False(t, service.IsActiveBackup("a", command.MessageID))
+	done, err := service.CompleteTaskResultWith(t.Context(), "a", command.MessageID, result, nil)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.NoError(t, service.RecordDispatchSuccess(t.Context(), command.ID))
+	require.True(t, service.IsActiveBackup("a", command.MessageID))
+	require.False(t, service.IsActiveBackup("b", command.MessageID))
+	require.False(t, service.IsActiveBackup("a", "unknown"))
+	now = *command.DeadlineAt
+	require.False(t, service.IsActiveBackup("a", command.MessageID))
+	for range 2 {
+		done, err = service.CompleteTaskResultWith(t.Context(), "a", command.MessageID, result, nil)
+		require.NoError(t, err)
+		require.False(t, done)
+	}
+	var stored db.AgentCommand
+	require.NoError(t, database.DB.First(&stored, "id = ?", command.ID).Error)
+	require.Equal(t, CommandStatusTimeout, stored.Status)
+	var task db.TaskHistory
+	require.NoError(t, database.DB.First(&task, "command_id = ?", command.ID).Error)
+	require.Equal(t, TaskStatusTimeout, task.Status)
+	require.Equal(t, "command timeout", task.ErrorLog)
+}
+
+func TestBackupResultRequiresMatchingRunningHistory(t *testing.T) {
+	database := setupCommandTestDB(t)
+	service := NewService(database, nil)
+	for _, change := range []map[string]any{
+		{"status": TaskStatusCancelled}, {"message_id": "other"}, {"agent_id": "b"}, {"type": "restore"},
+	} {
+		cmd := createCommandForTest(t, service, "a", protocol.TypeBackupNow)
+		require.NoError(t, service.RecordDispatchSuccess(t.Context(), cmd.ID))
+		require.NoError(t, database.DB.Model(&db.TaskHistory{}).Where("command_id = ?", cmd.ID).Updates(change).Error)
+		require.False(t, service.IsActiveBackup("a", cmd.MessageID))
+		done, err := service.CompleteTaskResultWith(t.Context(), "a", cmd.MessageID, protocol.TaskResultPayload{TaskType: "backup", Status: TaskStatusSuccess}, nil)
+		require.NoError(t, err)
+		require.False(t, done)
+		var stored db.AgentCommand
+		require.NoError(t, database.DB.First(&stored, "id = ?", cmd.ID).Error)
+		require.Equal(t, CommandStatusRunning, stored.Status)
+		require.Empty(t, stored.Result)
+	}
+}
+
+func TestRestoreResultCannotReplaceRequestedSnapshot(t *testing.T) {
+	database := setupCommandTestDB(t)
+	service := NewService(database, nil)
+	cmd := createCommandForTest(t, service, "a", protocol.TypeRestoreReq)
+	require.NoError(t, database.DB.Model(&db.TaskHistory{}).Where("command_id = ?", cmd.ID).Update("snapshot_id", "aa11").Error)
+	require.NoError(t, service.RecordDispatchSuccess(t.Context(), cmd.ID))
+	require.False(t, service.IsActiveBackup("a", cmd.MessageID))
+	result := protocol.TaskResultPayload{TaskType: "restore", AgentID: "a", Status: TaskStatusSuccess, SnapshotID: "bb22"}
+	done, err := service.CompleteTaskResultWith(t.Context(), "a", cmd.MessageID, result, nil)
+	require.NoError(t, err)
+	require.False(t, done)
+	result.SnapshotID = ""
+	done, err = service.CompleteTaskResultWith(t.Context(), "a", cmd.MessageID, result, nil)
+	require.NoError(t, err)
+	require.True(t, done)
+	var history db.TaskHistory
+	require.NoError(t, database.DB.First(&history, "command_id = ?", cmd.ID).Error)
+	require.Equal(t, "aa11", history.SnapshotID)
+}

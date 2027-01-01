@@ -164,7 +164,7 @@ func TestPolicyRevokePartialCleanupRetryAndReplacementRollback(t *testing.T) {
 	sendTestPolicy(t, h, sent, revocationTestPolicy("B", 3), true)
 }
 
-func TestPolicyRevokeCancelsOnlyScheduledWork(t *testing.T) {
+func TestPolicyRevokeCancelsScheduledWork(t *testing.T) {
 	for _, check := range []bool{false, true} {
 		name := "backup"
 		if check {

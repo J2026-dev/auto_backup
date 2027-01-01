@@ -36,7 +36,7 @@ func NewTelegramNotifier(config TelegramConfig) *TelegramNotifier {
 		botToken: config.BotToken,
 		chatID:   config.ChatID,
 		baseURL:  baseURL,
-		client:   &http.Client{Timeout: defaultHTTPTimeout},
+		client:   notificationClient(),
 	}
 }
 

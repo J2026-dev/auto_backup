@@ -105,7 +105,15 @@ func (h *BrowseHandler) BrowseAgent(c *gin.Context) {
 			return
 		}
 		payload, err := protocol.ParsePayload[protocol.DirBrowseRespPayload](&resp)
-		if err != nil {
+		if err != nil || resp.Type != protocol.TypeDirBrowseResp || resp.ID != msg.ID {
+			writeErrorResponse(c, http.StatusBadGateway, "invalid agent response")
+			return
+		}
+		if payload.Error != "" {
+			writeErrorResponse(c, http.StatusBadGateway, payload.Error)
+			return
+		}
+		if payload.Path != request.Path {
 			writeErrorResponse(c, http.StatusBadGateway, "invalid agent response")
 			return
 		}
@@ -165,7 +173,15 @@ func (h *BrowseHandler) DirSize(c *gin.Context) {
 			return
 		}
 		payload, err := protocol.ParsePayload[protocol.DirSizeRespPayload](&resp)
-		if err != nil {
+		if err != nil || resp.Type != protocol.TypeDirSizeResp || resp.ID != msg.ID {
+			writeErrorResponse(c, http.StatusBadGateway, "invalid agent response")
+			return
+		}
+		if payload.Error != "" {
+			writeErrorResponse(c, http.StatusBadGateway, payload.Error)
+			return
+		}
+		if payload.Path != request.Path {
 			writeErrorResponse(c, http.StatusBadGateway, "invalid agent response")
 			return
 		}

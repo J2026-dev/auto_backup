@@ -44,7 +44,7 @@ type runtimeOptions struct {
 
 func main() {
 	dataDir := flag.String("data-dir", "/data", "path to master data directory")
-	addr := flag.String("addr", ":8080", "HTTP listen address")
+	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	flag.Parse()
 
 	logRing := logbuf.New(2 * 1024 * 1024)
@@ -78,6 +78,9 @@ func main() {
 		Addr:              *addr,
 		Handler:           runtime.router,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	serverErr := make(chan error, 1)
@@ -122,8 +125,8 @@ func buildRuntimeWithOptions(ctx context.Context, database *db.Database, options
 
 	hub := ws.NewHub()
 	bus := events.NewBus()
-	progressCache := ws.NewBackupProgressCache()
 	commandService := commands.NewService(database, hub)
+	progressCache := ws.NewBackupProgressCache(commandService.IsActiveBackup)
 	api.SubscribeAgentStateEvents(database, bus)
 	notify.NewDispatcher(database, bus).Start()
 	policyLookup := api.CurrentPolicyLookup(database)

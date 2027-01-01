@@ -287,13 +287,16 @@ func NewNotifierFromConfig(notificationType string, raw json.RawMessage) (Notifi
 		if err := decodeStrictJSON(raw, &config); err != nil {
 			return nil, fmt.Errorf("decode telegram config: %w", err)
 		}
-		if strings.TrimSpace(config.BotToken) == "" {
+		if strings.TrimSpace(config.BotToken) == "" || config.BotToken == "[redacted]" || strings.ContainsAny(config.BotToken, "/?#%\\\r\n") {
 			return nil, errors.New("telegram bot_token is required")
 		}
 		if strings.TrimSpace(config.ChatID) == "" {
 			return nil, errors.New("telegram chat_id is required")
 		}
-		if strings.TrimSpace(config.BaseURL) != "" {
+		if strings.Contains(config.BaseURL, "?") {
+			return nil, errors.New("invalid telegram base_url")
+		}
+		if config.BaseURL != "" {
 			if err := validateWebhookURL(config.BaseURL); err != nil {
 				return nil, fmt.Errorf("telegram base_url: %w", err)
 			}
@@ -329,6 +332,19 @@ func NewNotifierFromConfig(notificationType string, raw json.RawMessage) (Notifi
 }
 
 func decodeStrictJSON(raw json.RawMessage, target any) error {
+	// encoding/json normally accepts case-insensitive aliases. The API masks
+	// and merges exact keys, so enforce the same spelling at the point of use.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		for _, ch := range key {
+			if ch != '_' && (ch < 'a' || ch > 'z') {
+				return errors.New("unknown field in notification config")
+			}
+		}
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {

@@ -19,7 +19,7 @@ func TestRestoreMissingAgent(t *testing.T) {
 	setup := setupRestoreAPI(t)
 
 	w := postAnyJSON(t, setup.router, "/api/agents/missing/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target_path": "/restore",
 	})
 
@@ -37,7 +37,7 @@ func TestRestoreValidation(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 	require.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -47,7 +47,7 @@ func TestRestoreOfflineQueuesCommandAndTask(t *testing.T) {
 	agent := createRestoreTestAgent(t, setup.database, "offline")
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target_path": "/restore",
 	})
 
@@ -75,7 +75,7 @@ func TestRestoreOfflineQueuesCommandAndTask(t *testing.T) {
 	assert.Equal(t, agent.ID, history.AgentID)
 	assert.Equal(t, "restore", history.Type)
 	assert.Equal(t, commands.TaskStatusPending, history.Status)
-	assert.Equal(t, "snap-1", history.SnapshotID)
+	assert.Equal(t, "abc123", history.SnapshotID)
 	assert.Equal(t, command.ID, history.CommandID)
 	assert.Equal(t, data["message_id"], history.MessageID)
 }
@@ -86,7 +86,7 @@ func TestRestoreSendsMessageAndRecordsRunningTask(t *testing.T) {
 	setup.hub.online[agent.ID] = true
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target_path": "/restore/target",
 	})
 
@@ -109,7 +109,7 @@ func TestRestoreSendsMessageAndRecordsRunningTask(t *testing.T) {
 	assert.Equal(t, messageID, sent.ID)
 	payload, err := protocol.ParsePayload[protocol.RestoreReqPayload](&sent)
 	require.NoError(t, err)
-	assert.Equal(t, "snap-1", payload.SnapshotID)
+	assert.Equal(t, "abc123", payload.SnapshotID)
 	assert.Equal(t, "/restore/target", payload.Target)
 
 	var command db.AgentCommand
@@ -126,7 +126,7 @@ func TestRestoreSendsMessageAndRecordsRunningTask(t *testing.T) {
 	assert.Equal(t, "restore", history.Type)
 	assert.Equal(t, commands.TaskStatusRunning, history.Status)
 	assert.Equal(t, messageID, history.MessageID)
-	assert.Equal(t, "snap-1", history.SnapshotID)
+	assert.Equal(t, "abc123", history.SnapshotID)
 	assert.Equal(t, command.ID, history.CommandID)
 	assert.NotNil(t, history.StartedAt)
 	assert.Nil(t, history.FinishedAt)
@@ -148,7 +148,7 @@ func TestRestoreUsesPolicyTimeoutHours(t *testing.T) {
 	require.NoError(t, setup.database.DB.Create(&policy).Error)
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target_path": "/restore/target",
 	})
 
@@ -171,7 +171,7 @@ func TestRestoreResolvesDatabaseSnapshotIDToResticSnapshotID(t *testing.T) {
 	pathsJSON := `["/etc"]`
 	snapshot := db.Snapshot{
 		AgentID:    agent.ID,
-		SnapshotID: "restic-snap-1",
+		SnapshotID: "facade0123456789",
 		Timestamp:  snapshotTime,
 		Paths:      pathsJSON,
 		Size:       512,
@@ -187,13 +187,13 @@ func TestRestoreResolvesDatabaseSnapshotIDToResticSnapshotID(t *testing.T) {
 	require.Len(t, setup.hub.sent, 1)
 	payload, err := protocol.ParsePayload[protocol.RestoreReqPayload](&setup.hub.sent[0].message)
 	require.NoError(t, err)
-	assert.Equal(t, "restic-snap-1", payload.SnapshotID)
+	assert.Equal(t, "facade0123456789", payload.SnapshotID)
 
 	body := parseJSON(t, w)
 	data := requireMap(t, body["data"])
 	var history db.TaskHistory
 	require.NoError(t, setup.database.DB.First(&history, "command_id = ?", data["command_id"]).Error)
-	assert.Equal(t, "restic-snap-1", history.SnapshotID)
+	assert.Equal(t, "facade0123456789", history.SnapshotID)
 }
 
 func TestRestoreAcceptsAcceptanceTargetAlias(t *testing.T) {
@@ -202,7 +202,7 @@ func TestRestoreAcceptsAcceptanceTargetAlias(t *testing.T) {
 	setup.hub.online[agent.ID] = true
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target":      "/opt/vaultfleet-restore",
 	})
 
@@ -220,7 +220,7 @@ func TestRestoreWithIncludePathsPassesThemInPayload(t *testing.T) {
 	markRestoreCapability(t, setup.database, agent.ID)
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id":   "snap-1",
+		"snapshot_id":   "abc123",
 		"target_path":   "/restore/target",
 		"include_paths": []string{"/etc/hosts", "/var/log/app.log"},
 	})
@@ -239,7 +239,7 @@ func TestRestoreWithIncludePathsRejectsAgentWithoutCapability(t *testing.T) {
 	setup.hub.online[agent.ID] = true
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id":   "snap-1",
+		"snapshot_id":   "abc123",
 		"target_path":   "/restore/target",
 		"include_paths": []string{"/etc/hosts"},
 	})
@@ -260,7 +260,7 @@ func TestRestoreRecordsPendingCommandAndTaskBeforeSendingMessage(t *testing.T) {
 	setup.hub.online[agent.ID] = true
 	setup.hub.beforeSend = func() {
 		var history db.TaskHistory
-		require.NoError(t, setup.database.DB.First(&history, "agent_id = ? AND snapshot_id = ?", agent.ID, "snap-1").Error)
+		require.NoError(t, setup.database.DB.First(&history, "agent_id = ? AND snapshot_id = ?", agent.ID, "abc123").Error)
 		assert.Equal(t, "restore", history.Type)
 		assert.Equal(t, commands.TaskStatusRunning, history.Status)
 
@@ -273,7 +273,7 @@ func TestRestoreRecordsPendingCommandAndTaskBeforeSendingMessage(t *testing.T) {
 	}
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target_path": "/restore/target",
 	})
 
@@ -288,7 +288,7 @@ func TestRestoreSendFailureLeavesCommandQueued(t *testing.T) {
 	setup.hub.sendErr = errors.New("websocket write failed")
 
 	w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 		"target_path": "/restore/target",
 	})
 
@@ -384,10 +384,30 @@ func TestInvalidRestoreDestinationsNeverReachOfflineQueue(t *testing.T) {
 	setup := setupRestoreAPI(t)
 	agent := createRestoreTestAgent(t, setup.database, "offline")
 	for _, p := range []string{"/", "/srv/..", "relative"} {
-		w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{"snapshot_id": "snap-1", "target_path": p})
+		w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{"snapshot_id": "abc123", "target_path": p})
 		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
 	var count int64
 	require.NoError(t, setup.database.DB.Model(&db.AgentCommand{}).Count(&count).Error)
+	require.Zero(t, count)
+}
+
+func TestInvalidSnapshotIDsNeverReachRestoreQueue(t *testing.T) {
+	setup := setupRestoreAPI(t)
+	agent := createRestoreTestAgent(t, setup.database, "offline")
+	other := db.Agent{Name: "other", Status: "offline"}
+	require.NoError(t, setup.database.DB.Create(&other).Error)
+	invalid := db.Snapshot{AgentID: agent.ID, SnapshotID: "--help"}
+	foreign := db.Snapshot{AgentID: other.ID, SnapshotID: "abc123"}
+	require.NoError(t, setup.database.DB.Create(&invalid).Error)
+	require.NoError(t, setup.database.DB.Create(&foreign).Error)
+	for _, id := range []string{"-r", "--help", "abc:/etc", "abc\n", " latest", "snap-1", invalid.ID, foreign.ID} {
+		w := postAnyJSON(t, setup.router, "/api/agents/"+agent.ID+"/restore", map[string]any{"snapshot_id": id, "target_path": "/restore"})
+		require.Equal(t, http.StatusBadRequest, w.Code, id)
+	}
+	var count int64
+	require.NoError(t, setup.database.DB.Model(&db.AgentCommand{}).Count(&count).Error)
+	require.Zero(t, count)
+	require.NoError(t, setup.database.DB.Model(&db.TaskHistory{}).Count(&count).Error)
 	require.Zero(t, count)
 }

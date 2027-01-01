@@ -180,7 +180,7 @@ func TestHandler_HeartbeatDispatchUpdatesLastSeen(t *testing.T) {
 func TestHandlerConnectionUpdatesAgentDatabaseState(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	database := setupHandlerTestDB(t)
-	agent := db.Agent{Name: "Tokyo-1", AgentToken: "ak_valid", Status: "offline"}
+	agent := db.Agent{Name: "Tokyo-1", AgentToken: db.TokenDigest("ak_valid"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 
 	hub := NewHub()
@@ -470,7 +470,7 @@ func TestDispatchBackupProgressUpdatesCache(t *testing.T) {
 	handler := NewHandler(setup.hub, setup.bus, validTestAuth, noPolicy, nil)
 	handler.ProgressCache = NewBackupProgressCache()
 	msg, err := protocol.NewMessage(protocol.TypeBackupProgress, protocol.BackupProgressPayload{
-		AgentID:     "payload-agent",
+		AgentID:     "agent-1",
 		Phase:       "backup",
 		PercentDone: 37.5,
 		TotalFiles:  20,
@@ -491,6 +491,10 @@ func TestDispatchBackupProgressUpdatesCache(t *testing.T) {
 	assert.Equal(t, "backup", progress.Phase)
 	assert.Equal(t, 37.5, progress.PercentDone)
 	assert.Equal(t, int64(1536), progress.BytesDone)
+
+	msg.Payload = json.RawMessage(`{"agent_id":"other","percent_done":100}`)
+	handler.dispatch("agent-1", *msg)
+	assert.Equal(t, progress, handler.ProgressCache.Get("agent-1", msg.ID))
 }
 
 func TestDispatchBackupProgressIgnoresInvalidPayload(t *testing.T) {
@@ -601,11 +605,15 @@ func TestHandler_TaskResultProcessorErrorDoesNotPublishTaskResultEvent(t *testin
 	handler := NewHandler(hub, bus, validTestAuth, noPolicy, func(string, protocol.Message) error {
 		return errors.New("database unavailable")
 	})
+	handler.ProgressCache = NewBackupProgressCache()
+	handler.ProgressCache.Set("agent-1", "backup-1", &protocol.BackupProgressPayload{PercentDone: 80})
 
 	handler.dispatch("agent-1", protocol.Message{
+		ID:      "backup-1",
 		Type:    protocol.TypeTaskResult,
 		Payload: json.RawMessage(`{"task_type":"backup","status":"success"}`),
 	})
+	assert.NotNil(t, handler.ProgressCache.Get("agent-1", "backup-1"))
 
 	select {
 	case event := <-eventsCh:
@@ -924,7 +932,7 @@ func TestHandler_FullRegistrationFlow(t *testing.T) {
 	database := setupHandlerTestDB(t)
 	agent := db.Agent{
 		Name:        "Tokyo-1",
-		EnrollToken: "ek_full_flow",
+		EnrollToken: db.TokenDigest("ek_full_flow"),
 		Status:      "offline",
 	}
 	require.NoError(t, database.DB.Create(&agent).Error)
@@ -947,13 +955,7 @@ func TestHandler_FullRegistrationFlow(t *testing.T) {
 	wsHandler := NewHandler(
 		hub,
 		bus,
-		func(token string) (string, error) {
-			var enrolled db.Agent
-			if err := database.DB.First(&enrolled, "agent_token = ?", token).Error; err != nil {
-				return "", err
-			}
-			return enrolled.ID, nil
-		},
+		masterapi.AuthenticateAgentByToken(database),
 		func(agentID string) (*protocol.Message, bool) {
 			if agentID != agent.ID {
 				return nil, false
@@ -976,11 +978,11 @@ func TestHandler_FullRegistrationFlow(t *testing.T) {
 	var stored db.Agent
 	require.NoError(t, database.DB.First(&stored, "id = ?", agent.ID).Error)
 	assert.Empty(t, stored.EnrollToken)
-	assert.Equal(t, cfg.AgentToken, stored.AgentToken)
+	assert.Equal(t, db.TokenDigest(cfg.AgentToken), stored.AgentToken)
 
 	conn, _, err := websocket.DefaultDialer.Dial(
-		websocketURL(server.URL, "/ws/agent", url.Values{"token": []string{cfg.AgentToken}}),
-		nil,
+		websocketURL(server.URL, "/ws/agent", nil),
+		http.Header{"Authorization": {"Bearer " + cfg.AgentToken}},
 	)
 	require.NoError(t, err)
 	defer conn.Close()

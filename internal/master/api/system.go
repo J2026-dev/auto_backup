@@ -19,6 +19,7 @@ import (
 )
 
 type SystemHandler struct {
+	Sessions *SessionStore
 	DB       *db.Database
 	Version  string
 	importMu sync.Mutex
@@ -58,7 +59,7 @@ func (h *SystemHandler) Export(c *gin.Context) {
 
 type changePasswordRequest struct {
 	CurrentPassword string `json:"current_password" binding:"required"`
-	NewPassword     string `json:"new_password" binding:"required,min=6"`
+	NewPassword     string `json:"new_password" binding:"required"`
 }
 
 func (h *SystemHandler) ChangePassword(c *gin.Context) {
@@ -68,6 +69,14 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 		return
 	}
 
+	if !validNewPassword(request.NewPassword) || len(request.CurrentPassword) > 72 {
+		writeErrorResponse(c, http.StatusBadRequest, "new password must be 12 to 72 bytes")
+		return
+	}
+	if h.Sessions != nil {
+		h.Sessions.credentialsMu.Lock()
+		defer h.Sessions.credentialsMu.Unlock()
+	}
 	var user db.User
 	if err := h.findPasswordChangeUser(c, &user); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -83,7 +92,7 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(request.CurrentPassword)); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid current password"})
+		writeErrorResponse(c, http.StatusForbidden, "invalid current password")
 		return
 	}
 
@@ -99,6 +108,10 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 		return
 	}
 
+	if h.Sessions != nil {
+		h.Sessions.deleteForUser(user.ID)
+		http.SetCookie(c.Writer, &http.Cookie{Name: sessionCookieName, Path: "/", MaxAge: -1, HttpOnly: true, Secure: requestIsSecure(c.Request), SameSite: http.SameSiteLaxMode})
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -123,6 +136,7 @@ func (h *SystemHandler) findPasswordChangeUser(c *gin.Context, user *db.User) er
 }
 
 func (h *SystemHandler) Import(c *gin.Context) {
+	_ = http.NewResponseController(c.Writer).SetReadDeadline(time.Now().Add(10 * time.Minute))
 	// Bound multipart parsing too, before FormFile can spool a large body to disk.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, backup.MaxImportSize+(1<<20))
 	file, err := c.FormFile("file")

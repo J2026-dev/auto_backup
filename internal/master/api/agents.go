@@ -12,6 +12,7 @@ import (
 
 	"github.com/J2026-dev/auto_backup/internal/master/commands"
 	"github.com/J2026-dev/auto_backup/internal/master/db"
+	"github.com/J2026-dev/auto_backup/internal/master/db/agentauth"
 )
 
 type AgentHandler struct {
@@ -43,6 +44,7 @@ type agentResponse struct {
 }
 
 func (h *AgentHandler) Create(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var request createAgentRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "invalid request"})
@@ -50,10 +52,12 @@ func (h *AgentHandler) Create(c *gin.Context) {
 	}
 
 	var agent db.Agent
+	var enrollToken string
 	err := withGeneratedToken("ek_", func(token string) error {
+		enrollToken = token
 		agent = db.Agent{
 			Name:        request.Name,
-			EnrollToken: token,
+			EnrollToken: db.TokenDigest(token),
 			Status:      "offline",
 		}
 		return h.DB.DB.Create(&agent).Error
@@ -74,7 +78,7 @@ func (h *AgentHandler) Create(c *gin.Context) {
 		"data": gin.H{
 			"id":           agent.ID,
 			"name":         agent.Name,
-			"enroll_token": agent.EnrollToken,
+			"enroll_token": enrollToken,
 		},
 	})
 }
@@ -100,6 +104,7 @@ func (h *AgentHandler) Get(c *gin.Context) {
 
 func (h *AgentHandler) Delete(c *gin.Context) {
 	id := c.Param("id")
+	defer agentauth.LockSession(id)()
 	blocked := errors.New("remove the policy, wait for revocation and finish active commands before removing the agent")
 	err := h.DB.DB.Transaction(func(tx *gorm.DB) error {
 		// Do not strand a live schedule or discard the only way for an offline
@@ -145,7 +150,9 @@ func (h *AgentHandler) Delete(c *gin.Context) {
 }
 
 func (h *AgentHandler) RegenerateToken(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	id := c.Param("id")
+	defer agentauth.LockSession(id)()
 	var enrollToken string
 
 	err := withGeneratedToken("ek_", func(token string) error {
@@ -153,7 +160,7 @@ func (h *AgentHandler) RegenerateToken(c *gin.Context) {
 			Where("id = ?", id).
 			Select("enroll_token", "agent_token", "status").
 			Updates(map[string]any{
-				"enroll_token": token,
+				"enroll_token": db.TokenDigest(token),
 				"status":       "offline",
 				"agent_token":  "",
 			})
@@ -192,18 +199,17 @@ func (h *AgentHandler) RegenerateToken(c *gin.Context) {
 }
 
 func (h *AgentHandler) GetInstallToken(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	agent, ok := h.findAgentByID(c, c.Param("id"))
 	if !ok {
 		return
 	}
 
-	enrolled := agent.EnrollToken == ""
 	c.JSON(http.StatusOK, gin.H{
 		"ok": true,
 		"data": gin.H{
-			"id":           agent.ID,
-			"enroll_token": agent.EnrollToken,
-			"enrolled":     enrolled,
+			"id":       agent.ID,
+			"enrolled": agent.AgentToken != "",
 		},
 	})
 }

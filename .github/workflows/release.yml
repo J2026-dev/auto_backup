@@ -54,8 +54,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run tests
-        run: go test ./... -v -race -count=1
+      - name: Run Go checks
+        run: |
+          go vet ./...
+          go test ./... -v -race -count=1
 
   docker:
     name: Publish Docker image
@@ -166,6 +168,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true
+          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
           files: |

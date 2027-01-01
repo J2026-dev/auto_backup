@@ -10,6 +10,7 @@ export interface AuthUser {
 
 export interface AuthCheck {
   authenticated: boolean;
+  csrf_token?: string;
   initialized: boolean;
   username?: string;
   user?: AuthUser;
@@ -17,7 +18,11 @@ export interface AuthCheck {
 
 export interface AuthCredentials {
   username: string;
-  password?: string;
+  password: string;
+}
+
+export interface InitCredentials extends AuthCredentials {
+  bootstrap_token: string;
 }
 
 export interface BrowseRequest {

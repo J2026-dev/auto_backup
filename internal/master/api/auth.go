@@ -2,11 +2,15 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -45,8 +49,10 @@ type Session struct {
 }
 
 type SessionStore struct {
-	mu       sync.RWMutex
-	sessions map[string]*Session
+	// Serialize password changes with credential verification and session creation.
+	credentialsMu sync.RWMutex
+	mu            sync.RWMutex
+	sessions      map[string]*Session
 }
 
 func NewSessionStore() *SessionStore {
@@ -80,6 +86,11 @@ func (s *SessionStore) store(token string, session *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	for key, v := range s.sessions {
+		if sessionExpired(v) {
+			delete(s.sessions, key)
+		}
+	}
 	s.sessions[token] = &stored
 }
 
@@ -108,6 +119,16 @@ func (s *SessionStore) Delete(token string) {
 	delete(s.sessions, token)
 }
 
+func (s *SessionStore) deleteForUser(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, session := range s.sessions {
+		if session.UserID == id {
+			delete(s.sessions, key)
+		}
+	}
+}
+
 func generateToken(prefix string) string {
 	token, err := generateTokenWithError(prefix)
 	if err != nil {
@@ -126,16 +147,20 @@ func generateTokenWithError(prefix string) (string, error) {
 }
 
 type AuthHandler struct {
-	DB       *db.Database
-	Sessions *SessionStore
-	initMu   sync.Mutex
+	DB           *db.Database
+	Sessions     *SessionStore
+	initMu       sync.Mutex
+	bootstrap    [32]byte
+	bootstrapErr error
 }
 
 func NewAuthHandler(database *db.Database) *AuthHandler {
-	return &AuthHandler{
+	h := &AuthHandler{
 		DB:       database,
 		Sessions: NewSessionStore(),
 	}
+	h.bootstrapErr = h.prepareBootstrap()
+	return h
 }
 
 func (h *AuthHandler) CheckInit(c *gin.Context) {
@@ -153,6 +178,7 @@ func (h *AuthHandler) CheckInit(c *gin.Context) {
 		if session, ok := h.Sessions.Get(token); ok {
 			data["authenticated"] = true
 			data["username"] = session.Username
+			data["csrf_token"] = csrfToken(token)
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -181,6 +207,19 @@ func (h *AuthHandler) InitSetup(c *gin.Context) {
 		return
 	}
 
+	if !validNewPassword(request.Password) || strings.TrimSpace(request.Username) == "" {
+		writeErrorResponse(c, http.StatusBadRequest, "password must be 12 to 72 bytes and username cannot be blank")
+		return
+	}
+	if h.bootstrapErr != nil {
+		writeErrorResponse(c, http.StatusServiceUnavailable, "bootstrap token unavailable; check the data directory")
+		return
+	}
+	digest := sha256.Sum256([]byte(request.BootstrapToken))
+	if request.BootstrapToken == "" || subtle.ConstantTimeCompare(digest[:], h.bootstrap[:]) != 1 {
+		writeErrorResponse(c, http.StatusForbidden, "invalid bootstrap token")
+		return
+	}
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(request.Password), bcrypt.DefaultCost)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "password hashing failed"})
@@ -196,11 +235,13 @@ func (h *AuthHandler) InitSetup(c *gin.Context) {
 		return
 	}
 
+	h.bootstrap = [32]byte{}
+	_ = os.Remove(filepath.Join(h.DB.DataDir, "bootstrap.token"))
 	if err := h.createSessionCookie(c, &user); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "session creation failed"})
 		return
 	}
-	c.JSON(http.StatusOK, authUserResponse(user.Username))
+	c.JSON(http.StatusOK, authUserResponse(user.Username, c.GetString("csrf_token")))
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -210,9 +251,17 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
+	if len(request.Password) > 72 {
+		writeErrorResponse(c, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	h.Sessions.credentialsMu.RLock()
+	defer h.Sessions.credentialsMu.RUnlock()
 	var user db.User
 	if err := h.DB.DB.First(&user, "username = ?", request.Username).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Spend the same bcrypt work for unknown users as for existing ones.
+			_, _ = bcrypt.GenerateFromPassword([]byte(request.Password), bcrypt.DefaultCost)
 			c.JSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "invalid credentials"})
 			return
 		}
@@ -229,7 +278,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "session creation failed"})
 		return
 	}
-	c.JSON(http.StatusOK, authUserResponse(user.Username))
+	c.JSON(http.StatusOK, authUserResponse(user.Username, c.GetString("csrf_token")))
 }
 
 func (h *AuthHandler) Logout(c *gin.Context) {
@@ -249,8 +298,9 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 }
 
 type initRequest struct {
-	Username string `json:"username" binding:"required"`
-	Password string `json:"password" binding:"required,min=6"`
+	Username       string `json:"username" binding:"required"`
+	Password       string `json:"password" binding:"required"`
+	BootstrapToken string `json:"bootstrap_token"`
 }
 
 type loginRequest struct {
@@ -267,6 +317,7 @@ func (h *AuthHandler) createSessionCookie(c *gin.Context, user *db.User) error {
 		return err
 	}
 
+	c.Set("csrf_token", csrfToken(token))
 	cookie := &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
@@ -281,11 +332,12 @@ func (h *AuthHandler) createSessionCookie(c *gin.Context, user *db.User) error {
 	return nil
 }
 
-func authUserResponse(username string) gin.H {
+func authUserResponse(username, csrf string) gin.H {
 	return gin.H{
 		"ok": true,
 		"data": gin.H{
-			"username": username,
+			"username":   username,
+			"csrf_token": csrf,
 		},
 	}
 }
@@ -304,14 +356,4 @@ func sessionExpired(session *Session) bool {
 	}
 
 	return nowFunc().Sub(session.CreateAt) >= sessionTTL
-}
-
-func requestIsSecure(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	if r.TLS != nil {
-		return true
-	}
-	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }

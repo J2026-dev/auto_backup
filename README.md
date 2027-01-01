@@ -68,7 +68,7 @@ docker compose up -d auto_backup
 默认镜像：
 
 ```text
-ghcr.io/j2026-dev/auto_backup:latest
+ghcr.io/j2026-dev/auto_backup:v0.1.1
 ```
 
 如果服务器无法访问 GHCR 或 GitHub Release，可以[从源码安装](#从源码安装)。
@@ -82,20 +82,25 @@ data/
 └── rollback/
 ```
 
-也可以用 Docker 指定正式版启动，以下以 [v0.1.0](https://github.com/J2026-dev/auto_backup/releases/tag/v0.1.0) 为例：
+也可以用 Docker 指定正式版启动，以下以 [v0.1.1](https://github.com/J2026-dev/auto_backup/releases/tag/v0.1.1) 为例：
 
 ```bash
 docker run -d \
   --name auto_backup \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v "$(pwd)/data:/data" \
   --restart unless-stopped \
-  ghcr.io/j2026-dev/auto_backup:v0.1.0
+  ghcr.io/j2026-dev/auto_backup:v0.1.1
 ```
 
-首次访问 Web UI 时，需要初始化管理员账号。
+首次访问时，在 Master 主机读取初始化令牌并填入设置页面。新管理员密码须为 12–72 个 UTF-8 字节。
 
-> 生产环境建议使用固定版本 tag，并通过反向代理启用 HTTPS / WSS。`http://` 示例只适合本地或受信任内网测试。
+```bash
+docker exec auto_backup cat /data/bootstrap.token
+# 从源码启动：cat ./data/bootstrap.token
+```
+
+不要共享令牌。令牌不包含在导出归档中，设置完成后会删除。默认只在宿主机回环地址发布端口。若远程 Agent 或浏览器需要连接，请[配置 HTTPS/WSS 反向代理](docs/release.md#upgrade-zh)。
 
 ### 2. 添加节点并安装 Agent
 
@@ -108,7 +113,7 @@ docker run -d \
 Master-hosted 示例：
 
 ```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+curl -fsSL --proto '=https' --proto-redir '=https' https://MASTER_HOST/install.sh | bash -s -- \
   --server https://MASTER_HOST \
   --token ek_xxxxxxxxxxxxxxxxxxxxxxxx
 ```
@@ -116,7 +121,7 @@ curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
 GitHub 代理示例：
 
 ```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+curl -fsSL --proto '=https' --proto-redir '=https' https://MASTER_HOST/install.sh | bash -s -- \
   --server https://MASTER_HOST \
   --token ek_xxxxxxxxxxxxxxxxxxxxxxxx \
   --github-proxy https://gh-proxy.example.com
@@ -136,7 +141,7 @@ curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
 ### 3. 卸载 Agent
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/J2026-dev/auto_backup/main/build/uninstall.sh | bash
+curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/J2026-dev/auto_backup/v0.1.1/build/uninstall.sh | bash
 ```
 
 该脚本仅停止并移除新版 `auto_backup-agent` 服务及其程序，保留配置、日志、`restic` 和 `rclone`。配置仍含敏感信息，退役节点时请单独妥善处理。**升级请勿卸载**。安装脚本不会覆盖已有 `agent.yaml`；手动升级请校验同架构二进制、停止服务、原位更换 `/usr/local/bin/auto_backup-agent` 后重启。
@@ -154,7 +159,7 @@ arch=amd64  # 按目标节点选择 amd64 或 arm64
 GOOS=linux GOARCH="$arch" make build-agent
 install -m 0644 bin/auto_backup-agent "./data/downloads/agent-linux-$arch"
 sha256sum "./data/downloads/agent-linux-$arch"
-./bin/auto_backup-master --data-dir ./data --addr :8080
+./bin/auto_backup-master --data-dir ./data --addr 127.0.0.1:8080
 ```
 
 使用 Docker 时，跳过 `make build-master`，用 `make docker-build && docker compose up -d --pull never auto_backup` 代替最后一行，在本机构建并启动 Master。容器仍挂载 `./data:/data`。`downloads` 是公开下载目录，只放可公开的 Agent 二进制，不放配置、密钥或备份。
@@ -162,7 +167,7 @@ sha256sum "./data/downloads/agent-linux-$arch"
 打开 Web UI 初始化管理员并添加节点。选择 **Master 服务器 → 源码安装 / 自定义 Agent 下载**，填写 `https://MASTER_HOST/download/agent-linux-amd64`（按架构修改）和上一步的 SHA-256。将 `MASTER_HOST` 换成节点可达的 Master 地址，在新节点上以 root 运行生成的命令。例如：
 
 ```bash
-curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
+curl -fsSL --proto '=https' --proto-redir '=https' https://MASTER_HOST/install.sh | bash -s -- \
   --server https://MASTER_HOST --token 'ek_REPLACE_ME' \
   --agent-url https://MASTER_HOST/download/agent-linux-amd64 \
   --agent-sha256 '替换为上一步的64位十六进制摘要'
@@ -210,7 +215,7 @@ curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
 ## 安全与信任边界
 
 - 生产环境建议通过反向代理启用 HTTPS / WSS。
-- Agent 注册使用一次性 `ek_` token，注册成功后保存长期 `agent_token`。
+- 一次性 `ek_` 注册令牌仅在创建或重新生成时展示，注册成功后换取长期 Agent 令牌。重新生成会断开旧 Agent；常规升级无需重新注册。
 - Master 使用 bcrypt 保存管理员密码哈希。
 - rclone 配置、restic 仓库密码和通知凭据在 Master 数据库中加密保存。
 - `/data/master.key` 是 Master 加密主密钥，必须和数据库一起备份并妥善保护。
@@ -228,7 +233,7 @@ curl -fsSL https://MASTER_HOST/install.sh | bash -s -- \
 ## 运维常用命令
 
 ```bash
-# 拉取最新 Master 镜像并重启
+# 更新 docker-compose.yml 中固定的版本标签后拉取镜像并重启
 docker compose pull auto_backup
 docker compose up -d auto_backup
 

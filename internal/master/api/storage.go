@@ -252,6 +252,10 @@ func (h *ConfigHandler) testStorage(c *gin.Context, storage *db.StorageConfig, r
 	if !ok {
 		return
 	}
+	if err := storagecheck.ValidateTestRequest(resolved); err != nil {
+		writeErrorResponse(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	result := h.storageTester().Test(c.Request.Context(), resolved)
 	writeStorageTestResult(c, http.StatusOK, result)
 }
@@ -471,17 +475,24 @@ func (h *ConfigHandler) resolveStorage(c *gin.Context, storage *db.StorageConfig
 	if !ok {
 		return empty, false, false
 	}
+	reused := false
 	for key, value := range config {
-		if !isRcloneSecretKey(key) || value != redactedSecretValue {
+		if value != redactedSecretValue {
 			continue
 		}
 		original, found := current[key]
-		if !found || storage == nil || storage.RcloneType != draft.RcloneType ||
-			(draft.RcloneType == "webdav" && !sameWebDAVOrigin(current["url"], config["url"])) {
+		if !isRcloneSecretKey(key) || !found || original == redactedSecretValue || storage == nil || storage.RcloneType != draft.RcloneType {
 			writeError(c, http.StatusBadRequest, "re-enter credentials for this storage endpoint")
 			return empty, false, false
 		}
 		config[key] = original
+		reused = true
+	}
+	// Resolve all placeholders first: the S3 access key ID is itself masked,
+	// but it is also the account to which the secret key is bound.
+	if reused && !sameStorageTarget(draft.RcloneType, current, config) {
+		writeError(c, http.StatusBadRequest, "re-enter credentials for this storage endpoint")
+		return empty, false, false
 	}
 	resolved := storagecheck.Request{RcloneType: draft.RcloneType, RcloneConfig: config, VerifyWrite: draft.VerifyWrite}
 	if err := storagecheck.ValidateRequest(resolved); err != nil {
@@ -490,6 +501,38 @@ func (h *ConfigHandler) resolveStorage(c *gin.Context, storage *db.StorageConfig
 	}
 	changed := storage == nil || storage.RcloneType != draft.RcloneType || !maps.Equal(config, current)
 	return resolved, changed, true
+}
+
+// Treat unrecognized options as part of the target, not as harmless metadata.
+// Only ignore known credential rotations and same-origin WebDAV directory edits.
+func sameStorageTarget(backend string, current, next map[string]string) bool {
+	old, draft := maps.Clone(current), maps.Clone(next)
+	if backend == "webdav" && !sameWebDAVOrigin(old["url"], draft["url"]) {
+		return false
+	}
+	for _, cfg := range []map[string]string{old, draft} {
+		for key := range cfg {
+			if key != strings.ToLower(key) {
+				return false
+			}
+		}
+		switch backend {
+		case "s3":
+			delete(cfg, "secret_access_key")
+		case "sftp":
+			if cfg["port"] == "" {
+				cfg["port"] = "22"
+			}
+			delete(cfg, "pass")
+		case "webdav":
+			delete(cfg, "url")
+			delete(cfg, "pass")
+			if cfg["vendor"] == "" {
+				cfg["vendor"] = "other"
+			}
+		}
+	}
+	return maps.Equal(old, draft)
 }
 
 func sameWebDAVOrigin(a, b string) bool {

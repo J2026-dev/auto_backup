@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/J2026-dev/auto_backup/pkg/redact"
 )
@@ -21,9 +23,11 @@ const (
 	logSourceNone
 )
 
-func detectLogSource(fallbackLogFile string) logSource {
+func detectLogSource(ctx context.Context, fallbackLogFile string) logSource {
 	if _, err := exec.LookPath("journalctl"); err == nil {
-		out, err := exec.Command("systemctl", "is-active", agentServiceName).Output()
+		cmd := exec.CommandContext(ctx, "systemctl", "is-active", agentServiceName)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.Output()
 		if err == nil && strings.TrimSpace(string(out)) == "active" {
 			return logSourceJournalctl
 		}
@@ -46,11 +50,11 @@ var defaultLogFile = "/var/log/" + agentServiceName + ".log"
 
 const redactionTailContextBytes = 64 * 1024
 
-func collectLogs(logFile string, maxBytes int) (string, error) {
-	source := detectLogSource(logFile)
+func collectLogs(ctx context.Context, logFile string, maxBytes int) (string, error) {
+	source := detectLogSource(ctx, logFile)
 	switch source {
 	case logSourceJournalctl:
-		return collectLogsFromJournalctl(maxBytes)
+		return collectLogsFromJournalctl(ctx, maxBytes)
 	case logSourceFile:
 		return collectLogsFromFile(logFile, maxBytes)
 	default:
@@ -58,15 +62,37 @@ func collectLogs(logFile string, maxBytes int) (string, error) {
 	}
 }
 
-func collectLogsFromJournalctl(maxBytes int) (string, error) {
+func collectLogsFromJournalctl(ctx context.Context, maxBytes int) (string, error) {
 	lines := journalctlLineLimit(maxBytes)
-	cmd := exec.Command("journalctl", "-u", agentServiceName, "--since", "24 hours ago", "--no-pager", "--lines", strconv.Itoa(lines))
-	out, err := cmd.Output()
+	cmd := exec.CommandContext(ctx, "journalctl", "-u", agentServiceName, "--since", "24 hours ago", "--no-pager", "--lines", strconv.Itoa(lines))
+	cmd.WaitDelay = time.Second
+	// --lines alone does not bound very long journal entries.
+	tail := &logTail{limit: tailReadBytes(maxBytes)}
+	cmd.Stdout = tail
+	err := cmd.Run()
 	if err != nil {
 		log.Printf("collect journalctl logs failed: %v", err)
 		return "", fmt.Errorf("collect journalctl logs: %w", err)
 	}
-	return redactAndLimit(string(out), maxBytes), nil
+	return redactAndLimit(string(tail.data), maxBytes), nil
+}
+
+type logTail struct {
+	data  []byte
+	limit int
+}
+
+func (w *logTail) Write(p []byte) (int, error) {
+	n := len(p)
+	if n >= w.limit {
+		w.data = append(w.data[:0], p[n-w.limit:]...)
+		return n, nil
+	}
+	w.data = append(w.data, p...)
+	if len(w.data) > w.limit {
+		w.data = w.data[len(w.data)-w.limit:]
+	}
+	return n, nil
 }
 
 func collectLogsFromFile(path string, maxBytes int) (string, error) {
@@ -89,13 +115,20 @@ func readTail(path string, maxBytes int) ([]byte, error) {
 		return os.ReadFile(path)
 	}
 
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular log file")
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
 
-	info, err := file.Stat()
+	info, err = file.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +141,7 @@ func readTail(path string, maxBytes int) ([]byte, error) {
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(file)
+	return io.ReadAll(io.LimitReader(file, int64(maxBytes)))
 }
 
 func journalctlLineLimit(maxBytes int) int {

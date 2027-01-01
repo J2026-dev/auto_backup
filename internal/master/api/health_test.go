@@ -157,7 +157,9 @@ func (p fakeHealthAgentStatusProvider) OnlineAgentCount() int {
 func newHealthTestRouter(database *db.Database, provider AgentStatusProvider) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	RegisterHealthRoutes(router, NewHealthHandler(database, provider))
+	h := NewHealthHandler(database, provider)
+	RegisterHealthRoutes(router, h)
+	router.GET("/metrics", h.Metrics)
 	return router
 }
 

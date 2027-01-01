@@ -66,8 +66,12 @@ func (h *SnapshotBrowseHandler) BrowseSnapshot(c *gin.Context) {
 		return
 	}
 
+	snapshotID, ok := resolveSnapshotID(c, h.DB, agentID, request.SnapshotID)
+	if !ok {
+		return
+	}
 	msg, err := protocol.NewMessage(protocol.TypeSnapshotBrowseReq, protocol.SnapshotBrowseReqPayload{
-		SnapshotID: request.SnapshotID,
+		SnapshotID: snapshotID,
 		Path:       request.Path,
 	})
 	if err != nil {

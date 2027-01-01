@@ -1,10 +1,12 @@
 import { validRestoreTarget } from "@/lib/restore-path";
-import { useState } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { skipToken, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { listSnapshots, refreshSnapshots, restoreSnapshot } from "@/services/snapshots";
 import { listAgents } from "@/services/agents";
-import { Snapshot } from "@/types/snapshot";
+import { SnapshotMetadata } from "@/components/snapshot-metadata";
+import { getCommand, listAgentCommands } from "@/services/commands";
+import { Snapshot, SnapshotRefreshResponse } from "@/types/snapshot";
 import { Button } from "@/components/ui/button";
 import { SnapshotTreeBrowser } from "@/components/snapshot-tree-browser";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -14,8 +16,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetFo
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
-import { format } from "date-fns";
-import { zhCN } from "date-fns/locale";
+import { safeFormatDate } from "@/lib/date";
 import { cn } from "@/lib/utils";
 import { ErrorPanel } from "@/components/error-panel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -44,19 +45,55 @@ export function SnapshotsPage() {
     enabled: !!agentId,
   });
 
+  // Keep the pending command separate from the cached list, keyed by its originating node.
+  const refreshKey = ["snapshot-refresh", agentId];
+  const { data: pending } = useQuery<SnapshotRefreshResponse | null>({
+    queryKey: refreshKey,
+    queryFn: skipToken,
+    initialData: null,
+  });
+  const command = useQuery({
+    queryKey: ["snapshot-command", agentId, pending?.command_id, pending?.message_id],
+    enabled: !!pending,
+    queryFn: async () => {
+      if (pending?.command_id) return getCommand(pending.command_id);
+      const commands = await listAgentCommands(agentId, { type: "snapshot_list_req", limit: 200 });
+      const match = commands.find((item) => item.message_id === pending?.message_id);
+      if (!match) throw new Error("未找到对应的快照刷新命令");
+      return match;
+    },
+    refetchInterval: (query) => query.state.status === "error" ? false : 3000,
+  });
+
+  useEffect(() => {
+    const result = command.data;
+    if (!pending || !result) return;
+    if (result.status === "succeeded") {
+      void queryClient.invalidateQueries({ queryKey: ["snapshots", agentId] });
+      toast.success("快照列表刷新成功");
+    } else if (result.status === "failed" || result.status === "timeout") {
+      toast.error(result.status === "timeout" ? "快照刷新超时" : "快照刷新失败", { description: result.error_message });
+    } else {
+      return;
+    }
+    queryClient.setQueryData(["snapshot-refresh", agentId], null);
+  }, [agentId, pending, command.data, queryClient]);
+
   const refreshMutation = useMutation({
-    mutationFn: () => refreshSnapshots(agentId),
-    onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["snapshots", agentId] });
-      if (data.message === "snapshot refresh queued") {
-        toast.info("快照刷新已排队", { description: "Agent 离线，上线后将自动执行" });
+    mutationFn: (id: string) => refreshSnapshots(id),
+    onSuccess: (data, id) => {
+      if (data.queued) {
+        if (!data.command_id && !data.message_id) {
+          toast.error("刷新已排队，但未返回可跟踪的命令 ID");
+          return;
+        }
+        queryClient.setQueryData(["snapshot-refresh", id], data);
       } else {
+        void queryClient.invalidateQueries({ queryKey: ["snapshots", id] });
         toast.success("快照列表刷新成功");
       }
     },
-    onError: (error: any) => {
-      toast.error("刷新快照失败", { description: error.message });
-    }
+    onError: (error) => toast.error("刷新快照失败", { description: error.message }),
   });
 
   const restoreMutation = useMutation({
@@ -118,14 +155,29 @@ export function SnapshotsPage() {
           <Button
             variant="outline"
             size="icon"
-            disabled={!agentId || isFetching || refreshMutation.isPending}
-            onClick={() => refreshMutation.mutate()}
+            disabled={!agentId || !!pending || isFetching || refreshMutation.isPending}
+            onClick={() => refreshMutation.mutate(agentId)}
             title="请求 Agent 刷新快照列表"
           >
             <RefreshCw className={cn("h-4 w-4", (isFetching || refreshMutation.isPending) && "animate-spin")} />
           </Button>
         </div>
       </div>
+
+      {pending && (
+        <Alert>
+          <AlertTitle>快照刷新已排队，等待 Agent 完成</AlertTitle>
+          <AlertDescription>
+            {pending.command_id && <div>Command ID: {pending.command_id}</div>}
+            {pending.message_id && <div>Message ID: {pending.message_id}</div>}
+            {command.isError && (
+              <div>查询进度失败：{command.error.message}
+                <Button variant="outline" size="sm" onClick={() => void command.refetch()}>重试查询</Button>
+              </div>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
 
       {!agentId ? (
         <div className="space-y-6">
@@ -174,7 +226,7 @@ export function SnapshotsPage() {
                 <TableHead>ID</TableHead>
                 <TableHead>时间</TableHead>
                 <TableHead>包含路径</TableHead>
-                <TableHead>主机 / 用户</TableHead>
+                <TableHead>主机 / 用户及大小</TableHead>
                 <TableHead className="text-right">操作</TableHead>
               </TableRow>
             </TableHeader>
@@ -188,14 +240,12 @@ export function SnapshotsPage() {
                   <TableRow key={s.id}>
                     <TableCell className="font-mono text-xs">{s.id.substring(0, 8)}</TableCell>
                     <TableCell className="text-xs">
-                      {format(new Date(s.time), "yyyy-MM-dd HH:mm:ss", { locale: zhCN })}
+                      {safeFormatDate(s.time, "yyyy-MM-dd HH:mm:ss")}
                     </TableCell>
                     <TableCell className="text-xs truncate max-w-[300px]">
-                      {(s.paths ?? []).join(", ")}
+                      {(s.paths ?? []).join(", ") || "—"}
                     </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {s.hostname} / {s.username}
-                    </TableCell>
+                    <TableCell><SnapshotMetadata snapshot={s} /></TableCell>
                     <TableCell className="text-right">
                       <Button variant="ghost" size="sm" onClick={() => handleOpenRestore(s)}>
                         <Undo2 className="mr-2 h-4 w-4" /> 恢复
@@ -248,7 +298,7 @@ export function SnapshotsPage() {
 
               <div className="space-y-1">
                 <Label className="text-muted-foreground">快照时间</Label>
-                <div className="text-sm">{selectedSnapshot && format(new Date(selectedSnapshot.time), "yyyy-MM-dd HH:mm:ss", { locale: zhCN })}</div>
+                <div className="text-sm">{selectedSnapshot && safeFormatDate(selectedSnapshot.time, "yyyy-MM-dd HH:mm:ss")}</div>
               </div>
 
               <SnapshotTreeBrowser

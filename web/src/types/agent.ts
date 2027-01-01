@@ -26,5 +26,6 @@ export interface ApiAgent {
 
 export interface CreateAgentResponse {
   id: string;
+  name?: string;
   enroll_token: string;
 }

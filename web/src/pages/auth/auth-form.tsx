@@ -8,6 +8,8 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { initAdmin, login } from "@/services/auth";
+import { passwordHint, validNewPassword } from "@/lib/password";
+import type { AuthCredentials, InitCredentials } from "@/types/api";
 import { ApiError } from "@/services/http";
 
 export function AuthPanel({ children }: { children: ReactNode }) {
@@ -35,7 +37,7 @@ function PasswordField({ setup, confirm = false }: { setup: boolean; confirm?: b
         <Input
           id={id} name={id} type={visible ? "text" : "password"} required
           autoComplete={setup ? "new-password" : "current-password"}
-          placeholder={confirm ? "请再次输入密码" : setup ? "至少 6 个字符" : "请输入密码"}
+          placeholder={confirm ? "请再次输入密码" : setup ? "12 到 72 字节（UTF-8）" : "请输入密码"}
           className="h-12 px-12"
         />
         <Button
@@ -58,10 +60,13 @@ export interface AuthPageProps {
 export function AuthForm({ setup, onComplete }: AuthPageProps & { setup: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const mutation = useMutation({
-    mutationFn: setup ? initAdmin : login,
+    gcTime: 0,
+    mutationFn: (body: AuthCredentials | InitCredentials) =>
+      "bootstrap_token" in body ? initAdmin(body) : login(body),
     onSuccess: () => onComplete(),
     onError: (err) => {
-      if (err instanceof ApiError && err.status === 401) setError("用户名或密码不正确，请重新输入。");
+      if (setup && err instanceof ApiError && err.status === 403) setError("初始化令牌无效，请重新读取 bootstrap.token。");
+      else if (err instanceof ApiError && err.status === 401) setError("用户名或密码不正确，请重新输入。");
       else if (err.message === "system already initialized") setError("管理员已初始化，请刷新页面后登录。");
       else setError(err instanceof ApiError ? err.message : "无法连接到服务，请检查网络后重试。");
     },
@@ -74,10 +79,12 @@ export function AuthForm({ setup, onComplete }: AuthPageProps & { setup: boolean
     const username = String(values.get("username") ?? "");
     const password = String(values.get("password") ?? "");
     if (!username.trim()) return setError("请输入用户名。");
-    if (setup && Array.from(password).length < 6) return setError("密码至少需要 6 个字符。");
+    const bootstrap_token = String(values.get("bootstrap_token") ?? "").trim();
+    if (setup && !bootstrap_token) return setError("请输入初始化令牌。");
+    if (setup && !validNewPassword(password)) return setError(passwordHint);
     if (setup && password !== values.get("confirmPassword")) return setError("两次输入的密码不一致。");
     setError(null);
-    mutation.mutate({ username, password });
+    mutation.mutate(setup ? { username, password, bootstrap_token } : { username, password });
   }
 
   return (
@@ -98,6 +105,18 @@ export function AuthForm({ setup, onComplete }: AuthPageProps & { setup: boolean
               />
             </div>
           </div>
+          {setup && (
+            <div className="space-y-2">
+              <Label htmlFor="bootstrap_token">初始化令牌</Label>
+              <Input id="bootstrap_token" name="bootstrap_token" type="password" autoComplete="off"
+                required className="h-12" placeholder="请输入 bootstrap_token" aria-describedby="bootstrap-help" />
+              <div id="bootstrap-help" className="space-y-1 text-xs leading-relaxed text-muted-foreground">
+                <p>在主控服务器执行：</p>
+                <code className="block break-all select-all">docker exec auto_backup cat /data/bootstrap.token</code>
+                <p>也可直接读取主控数据目录中的 bootstrap.token。初始化前重启主控会刷新令牌，首次初始化成功后令牌文件会被删除。</p>
+              </div>
+            </div>
+          )}
           <PasswordField setup={setup} />
           {setup && <PasswordField setup confirm />}
         </fieldset>

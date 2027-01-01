@@ -93,6 +93,7 @@ type Handler struct {
 	scheduledPolicy          *protocol.PolicyPushPayload // protected by configMu
 	cancelScheduled          context.CancelFunc
 	pendingRevocation        *protocol.PolicyPushPayload
+	stopped                  bool // protected by configMu
 }
 
 func NewHandler(config HandlerConfig) *Handler {
@@ -264,18 +265,7 @@ func (h *Handler) runCheckForPolicy(ctx context.Context, agentID string, policyP
 	if agentID == "" {
 		agentID = policyPayload.AgentID
 	}
-	startedAt := time.Now()
-	if err := h.ensurePolicyFiles(policyPayload); err != nil {
-		log.Printf("prepare policy files failed: %v", err)
-		h.sendTaskResult(h.failedTypedTaskResult(agentID, "maintenance", "", "prepare policy files: "+err.Error(), startedAt))
-		return
-	}
-	cfg := executorConfigForPolicy(h.configDir, policyPayload)
-	if ctx.Err() != nil {
-		return
-	}
-	result := h.maintenanceRunner(ctx, cfg, executor.OpCheck)
-	h.sendTaskResult(result.ToProtocol(agentID, startedAt))
+	h.runMaintenanceForPolicy(ctx, "", agentID, policyPayload, executor.OpCheck)
 }
 
 func (h *Handler) handlePolicyPush(msg protocol.Message) {
@@ -310,6 +300,9 @@ func (h *Handler) applyPolicy(pushedPolicy *protocol.PolicyPushPayload) error {
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 
+	if h.stopped {
+		return errTaskDraining
+	}
 	current, err := h.policyStore.LoadPolicyState()
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -442,16 +435,20 @@ func readPolicyFile(path string) (string, os.FileInfo, error) {
 // Stage only missing, changed or insecure files. Neither an unchanged file
 // nor the live password scheduled for removal may be deleted by cleanup.
 func (h *Handler) stagePolicyFiles(p *protocol.PolicyPushPayload) (*stagedPolicyFiles, error) {
-	if p == nil || h.configDir == "" {
+	return stagePolicyFilesIn(h.configDir, p)
+}
+
+func stagePolicyFilesIn(dir string, p *protocol.PolicyPushPayload) (*stagedPolicyFiles, error) {
+	if p == nil || dir == "" {
 		return nil, errors.New("policy or config directory not configured")
 	}
 	if !p.PlainBackup && p.ResticPassword != "" && strings.TrimSpace(p.ResticPassword) == "" {
 		return nil, errors.New("configured restic password contains only whitespace")
 	}
-	if err := os.MkdirAll(h.configDir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	current, confInfo, err := readPolicyFile(filepath.Join(h.configDir, "rclone.conf"))
+	current, confInfo, err := readPolicyFile(filepath.Join(dir, "rclone.conf"))
 	if err != nil {
 		return nil, err
 	}
@@ -459,13 +456,13 @@ func (h *Handler) stagePolicyFiles(p *protocol.PolicyPushPayload) (*stagedPolicy
 	if err != nil {
 		return nil, err
 	}
-	password, passInfo, err := readPolicyFile(filepath.Join(h.configDir, ".restic-password"))
+	password, passInfo, err := readPolicyFile(filepath.Join(dir, ".restic-password"))
 	if err != nil {
 		return nil, err
 	}
 	staged := &stagedPolicyFiles{}
 	if confInfo == nil || confInfo.Mode().Perm() != 0o600 || current != wanted {
-		staged.rclonePath, err = writeSecureTempFile(h.configDir, "rclone.conf.*", []byte(wanted))
+		staged.rclonePath, err = writeSecureTempFile(dir, "rclone.conf.*", []byte(wanted))
 		if err != nil {
 			return nil, err
 		}
@@ -473,7 +470,7 @@ func (h *Handler) stagePolicyFiles(p *protocol.PolicyPushPayload) (*stagedPolicy
 	if p.PlainBackup {
 		staged.removePassword = passInfo != nil
 	} else if passInfo == nil || passInfo.Mode().Perm() != 0o600 || password != p.ResticPassword {
-		staged.passwordPath, err = writeSecureTempFile(h.configDir, ".restic-password.*", []byte(p.ResticPassword))
+		staged.passwordPath, err = writeSecureTempFile(dir, ".restic-password.*", []byte(p.ResticPassword))
 		if err != nil {
 			staged.cleanup()
 			return nil, err
@@ -634,7 +631,7 @@ func (h *Handler) handleBackupNow(msg protocol.Message) {
 		return
 	}
 
-	policyPayload, err := h.policyStore.LoadPolicy()
+	policyPayload, err := h.loadTaskPolicy(agentID)
 	if err != nil {
 		log.Printf("load policy failed: %v", err)
 		h.sendTaskResultWithID(msg.ID, h.failedTaskResult(agentID, "load policy: "+err.Error(), time.Now()))
@@ -643,7 +640,7 @@ func (h *Handler) handleBackupNow(msg protocol.Message) {
 	if agentID == "" {
 		agentID = policyPayload.AgentID
 	}
-	startErr := h.tasks.Start(msg.ID, taskTypeBackup, func(ctx context.Context) {
+	startErr := h.tasks.start(msg.ID, taskTypeBackup, policyPayload.PlainBackup, func(ctx context.Context) {
 		h.runBackupForPolicy(ctx, msg.ID, agentID, policyPayload)
 	})
 	if startErr != nil {
@@ -681,7 +678,7 @@ func (h *Handler) handleMaintenance(msg protocol.Message) {
 		return
 	}
 
-	policyPayload, err := h.policyStore.LoadPolicy()
+	policyPayload, err := h.loadTaskPolicy(agentID)
 	if err != nil {
 		log.Printf("load policy failed: %v", err)
 		h.sendTaskResultWithID(msg.ID, h.failedTypedTaskResult(agentID, "maintenance", "", "load policy: "+err.Error(), time.Now()))
@@ -692,16 +689,8 @@ func (h *Handler) handleMaintenance(msg protocol.Message) {
 	}
 
 	op := executor.MaintenanceOp(payload.Operation)
-	startErr := h.tasks.Start(msg.ID, taskTypeBackup, func(ctx context.Context) {
-		startedAt := time.Now()
-		if err := h.ensurePolicyFiles(policyPayload); err != nil {
-			log.Printf("prepare policy files failed: %v", err)
-			h.sendTaskResultWithID(msg.ID, h.failedTypedTaskResult(agentID, "maintenance", "", "prepare policy files: "+err.Error(), startedAt))
-			return
-		}
-		cfg := executorConfigForPolicy(h.configDir, policyPayload)
-		result := h.maintenanceRunner(ctx, cfg, op)
-		h.sendTaskResultWithID(msg.ID, result.ToProtocol(agentID, startedAt))
+	startErr := h.tasks.start(msg.ID, taskTypeMaintenance, policyPayload.PlainBackup, func(ctx context.Context) {
+		h.runMaintenanceForPolicy(ctx, msg.ID, agentID, policyPayload, op)
 	})
 	if startErr != nil {
 		h.sendTaskResultWithID(msg.ID, h.failedTypedTaskResult(agentID, "maintenance", "", startErr.Error(), time.Now()))
@@ -717,31 +706,28 @@ func (h *Handler) runBackupForPolicy(ctx context.Context, messageID string, agen
 	}
 
 	startedAt := time.Now()
-	if err := h.ensurePolicyFiles(policyPayload); err != nil {
-		log.Printf("prepare policy files failed: %v", err)
-		h.sendTaskResultWithID(messageID, h.failedTaskResult(agentID, "prepare policy files: "+err.Error(), startedAt))
-		return
-	}
-	cfg := executorConfigForPolicy(h.configDir, policyPayload)
-	if messageID == "" && ctx.Err() != nil {
+	cfg, cleanup, err := h.prepareTask(ctx, policyPayload)
+	if err != nil {
+		h.taskResult(ctx, messageID, h.failedTaskResult(agentID, "prepare policy files: "+err.Error(), startedAt))
 		return
 	}
 	result := h.backupRunnerWithProgress(ctx, cfg, h.backupProgressCallback(messageID, agentID))
-	if ctx.Err() == context.Canceled {
-		result.Status = "cancelled"
-		if result.ErrorLog == "" {
-			result.ErrorLog = ctx.Err().Error()
-		}
+	if result.Status != "success" || len(result.Snapshots) == 0 || ctx.Err() != nil {
+		cleanup()
+		h.taskResult(ctx, messageID, result.ToProtocol(agentID, startedAt))
+		return
 	}
-	h.sendTaskResultWithID(messageID, result.ToProtocol(agentID, startedAt))
-
-	if result.Status == "success" && len(result.Snapshots) > 0 {
-		go h.warmSnapshotCache(context.Background(), cfg, result.Snapshots)
-	}
+	// Report success immediately, but keep the worker, credentials and lifetime
+	// registered through the bounded cache warm-up (including plain sync).
+	defer cleanup()
+	h.taskResult(ctx, messageID, result.ToProtocol(agentID, startedAt))
+	warmCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	h.warmSnapshotCache(warmCtx, cfg, result.Snapshots)
 }
 
 func (h *Handler) warmSnapshotCache(ctx context.Context, cfg executor.ExecutorConfig, snapshots []executor.SnapshotInfo) {
-	if h.snapshotCache == nil {
+	if h.snapshotCache == nil || ctx.Err() != nil {
 		return
 	}
 
@@ -769,6 +755,9 @@ func (h *Handler) warmSnapshotCache(ctx context.Context, cfg executor.ExecutorCo
 		if err != nil {
 			log.Printf("warm snapshot cache %s failed: %v", snapshot.ID, err)
 			continue
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		if err := h.snapshotCache.Put(snapshot.ID, entries); err != nil {
 			log.Printf("write snapshot cache %s failed: %v", snapshot.ID, err)
@@ -983,6 +972,10 @@ func executorConfigForPolicy(configDir string, policyPayload *protocol.PolicyPus
 func (h *Handler) ensurePolicyFiles(p *protocol.PolicyPushPayload) error {
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
+	return h.ensurePolicyFilesLocked(p)
+}
+
+func (h *Handler) ensurePolicyFilesLocked(p *protocol.PolicyPushPayload) error {
 	// Check even on the no-file-changes fast path: two policies can have
 	// identical credentials but different revisions, schedules or directories.
 	if h.pendingRevocation != nil || (p != nil && h.agentID != "" && p.AgentID != "" && p.AgentID != h.agentID) {
@@ -1043,6 +1036,7 @@ func snapshotRunnerForConfig(cfg executor.ExecutorConfig) snapshotRunner {
 	return executor.ResticRunner{
 		RcloneConfPath:  conf,
 		PasswordFile:    filepath.Join(cfg.ConfigDir, ".restic-password"),
+		CacheDir:        cfg.CacheDir,
 		RepoPath:        cfg.RepoPath,
 		RcloneExtraArgs: args,
 	}
@@ -1080,7 +1074,7 @@ func (h *Handler) handleRestoreReq(msg protocol.Message) {
 		return
 	}
 
-	policyPayload, err := h.policyStore.LoadPolicy()
+	policyPayload, err := h.loadTaskPolicy(h.agentID)
 	if err != nil {
 		if os.IsNotExist(err) {
 			h.sendTaskResultWithID(msg.ID, h.failedTypedTaskResult(h.agentID, "restore", req.SnapshotID, "no backup policy configured for this agent", time.Now()))
@@ -1095,14 +1089,18 @@ func (h *Handler) handleRestoreReq(msg protocol.Message) {
 		agentID = h.agentID
 	}
 
-	startErr := h.tasks.Start(msg.ID, taskTypeRestore, func(ctx context.Context) {
+	startErr := h.tasks.start(msg.ID, taskTypeRestore, policyPayload.PlainBackup, func(ctx context.Context) {
 		startedAt := time.Now()
-		if err := h.ensurePolicyFiles(policyPayload); err != nil {
-			h.sendTaskResultWithID(msg.ID, h.failedTypedTaskResult(agentID, "restore", req.SnapshotID, "prepare policy files: "+err.Error(), startedAt))
+		cfg, cleanup, err := h.prepareTask(ctx, policyPayload)
+		if err != nil {
+			h.taskResult(ctx, msg.ID, h.failedTypedTaskResult(agentID, "restore", req.SnapshotID, "prepare policy files: "+err.Error(), startedAt))
 			return
 		}
 		h.sendRestoreProgress(msg.ID, agentID, req.SnapshotID)
-		err := h.restoreRunner(ctx, executorConfigForPolicy(h.configDir, policyPayload), req.SnapshotID, req.Target, req.IncludePaths)
+		if err = ctx.Err(); err == nil {
+			err = h.restoreRunner(ctx, cfg, req.SnapshotID, req.Target, req.IncludePaths)
+		}
+		cleanup()
 		finishedAt := time.Now()
 		result := protocol.TaskResultPayload{
 			AgentID:    agentID,
@@ -1117,13 +1115,7 @@ func (h *Handler) handleRestoreReq(msg protocol.Message) {
 			result.Status = "failed"
 			result.ErrorLog = err.Error()
 		}
-		if ctx.Err() == context.Canceled {
-			result.Status = "cancelled"
-			if result.ErrorLog == "" {
-				result.ErrorLog = ctx.Err().Error()
-			}
-		}
-		h.sendTaskResultWithID(msg.ID, result)
+		h.taskResult(ctx, msg.ID, result)
 	})
 	if startErr != nil {
 		h.sendTaskResultWithID(msg.ID, h.failedTypedTaskResult(agentID, "restore", req.SnapshotID, startErr.Error(), time.Now()))
@@ -1163,7 +1155,7 @@ func (h *Handler) handleSnapshotListReq(msg protocol.Message) {
 		return
 	}
 
-	policyPayload, err := h.policyStore.LoadPolicy()
+	policyPayload, err := h.loadTaskPolicy(agentID)
 	if err != nil {
 		if os.IsNotExist(err) {
 			h.sendSnapshotListResp(msg.ID, agentID, nil, "no backup policy configured for this agent")
@@ -1178,18 +1170,26 @@ func (h *Handler) handleSnapshotListReq(msg protocol.Message) {
 	}
 
 	finalAgentID := agentID
-	_ = h.tasks.Start(msg.ID, taskTypeQuery, func(ctx context.Context) {
-		if err := h.ensurePolicyFiles(policyPayload); err != nil {
+	startErr := h.tasks.start(msg.ID, taskTypeQuery, policyPayload.PlainBackup, func(ctx context.Context) {
+		cfg, cleanup, err := h.prepareTask(ctx, policyPayload)
+		if err != nil {
 			h.sendSnapshotListResp(msg.ID, finalAgentID, nil, "prepare policy files: "+err.Error())
 			return
 		}
-		snapshots, err := h.snapshotListRunner(ctx, executorConfigForPolicy(h.configDir, policyPayload))
+		snapshots, err := h.snapshotListRunner(ctx, cfg)
+		cleanup()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			h.sendSnapshotListResp(msg.ID, finalAgentID, nil, err.Error())
 			return
 		}
 		h.sendSnapshotListResp(msg.ID, finalAgentID, snapshotsToProtocol(snapshots), "")
 	})
+	if startErr != nil {
+		h.sendSnapshotListResp(msg.ID, finalAgentID, nil, startErr.Error())
+	}
 }
 
 func (h *Handler) sendSnapshotListResp(messageID string, agentID string, snapshots []protocol.SnapshotInfo, errorText string) {
@@ -1236,7 +1236,7 @@ func (h *Handler) snapshotEntriesForBrowse(ctx context.Context, cfg executor.Exe
 		return nil, err
 	}
 
-	if useCache {
+	if useCache && ctx.Err() == nil {
 		if err := h.snapshotCache.Put(snapshotID, entries); err != nil {
 			log.Printf("write snapshot cache %s failed: %v", snapshotID, err)
 		}
@@ -1256,7 +1256,7 @@ func (h *Handler) handleSnapshotBrowseReq(msg protocol.Message) {
 		return
 	}
 
-	policyPayload, err := h.policyStore.LoadPolicy()
+	policyPayload, err := h.loadTaskPolicy(h.agentID)
 	if err != nil {
 		if os.IsNotExist(err) {
 			h.sendSnapshotBrowseResp(msg.ID, req.SnapshotID, nil, "no backup policy configured for this agent")
@@ -1269,13 +1269,17 @@ func (h *Handler) handleSnapshotBrowseReq(msg protocol.Message) {
 
 	snapshotID := req.SnapshotID
 	path := req.Path
-	cfg := executorConfigForPolicy(h.configDir, policyPayload)
-	_ = h.tasks.Start(msg.ID, taskTypeQuery, func(ctx context.Context) {
-		if err := h.ensurePolicyFiles(policyPayload); err != nil {
+	startErr := h.tasks.start(msg.ID, taskTypeQuery, policyPayload.PlainBackup, func(ctx context.Context) {
+		cfg, cleanup, err := h.prepareTask(ctx, policyPayload)
+		if err != nil {
 			h.sendSnapshotBrowseResp(msg.ID, snapshotID, nil, "prepare policy files: "+err.Error())
 			return
 		}
 		entries, err := h.snapshotEntriesForBrowse(ctx, cfg, snapshotID)
+		cleanup()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			h.sendSnapshotBrowseResp(msg.ID, snapshotID, nil, err.Error())
 			return
@@ -1298,6 +1302,9 @@ func (h *Handler) handleSnapshotBrowseReq(msg protocol.Message) {
 		}
 		h.sendSnapshotBrowseResp(msg.ID, snapshotID, protoEntries, "")
 	})
+	if startErr != nil {
+		h.sendSnapshotBrowseResp(msg.ID, snapshotID, nil, startErr.Error())
+	}
 }
 
 func (h *Handler) sendSnapshotBrowseResp(messageID string, snapshotID string, entries []protocol.SnapshotFileEntry, errorText string) {
@@ -1374,37 +1381,6 @@ func filterTopLevelEntries(entries []executor.SnapshotFileEntry) []executor.Snap
 	return result
 }
 
-func (h *Handler) handleCollectLogsReq(msg protocol.Message) {
-	req, err := protocol.ParsePayload[protocol.CollectLogsReqPayload](&msg)
-	maxBytes := 5 * 1024 * 1024
-	if err == nil && req.MaxBytes > 0 && req.MaxBytes < maxBytes {
-		maxBytes = req.MaxBytes
-	}
-
-	logs := ""
-	errorText := ""
-	if h.logFile != "" {
-		logs, err = collectLogsFromFile(h.logFile, maxBytes)
-	} else {
-		logs, err = collectLogs(defaultLogFile, maxBytes)
-	}
-	if err != nil {
-		errorText = err.Error()
-	}
-	resp, err := protocol.NewMessage(protocol.TypeCollectLogsResp, protocol.CollectLogsRespPayload{
-		Logs:  logs,
-		Error: errorText,
-	})
-	if err != nil {
-		log.Printf("create collect_logs response failed: %v", err)
-		return
-	}
-	resp.ID = msg.ID
-	if err := h.sendMessage(*resp); err != nil {
-		log.Printf("send collect_logs response failed: %v", err)
-	}
-}
-
 func snapshotsToProtocol(snapshots []executor.SnapshotInfo) []protocol.SnapshotInfo {
 	result := make([]protocol.SnapshotInfo, 0, len(snapshots))
 	for _, snapshot := range snapshots {
@@ -1416,73 +1392,6 @@ func snapshotsToProtocol(snapshots []executor.SnapshotInfo) []protocol.SnapshotI
 		})
 	}
 	return result
-}
-
-func (h *Handler) handleDirBrowseReq(msg protocol.Message) {
-	req, err := protocol.ParsePayload[protocol.DirBrowseReqPayload](&msg)
-	if err != nil {
-		log.Printf("parse directory browse request failed: %v", err)
-		return
-	}
-
-	if req.Depth <= 0 || req.Depth > 3 {
-		req.Depth = 2
-	}
-
-	entries, browseErr := h.browse("/", req.Path, req.Depth)
-	payload := protocol.DirBrowseRespPayload{
-		Path:    req.Path,
-		Entries: entries,
-	}
-	if browseErr != nil {
-		payload.Error = browseErr.Error()
-		payload.Entries = nil
-	}
-
-	resp, err := protocol.NewMessage(protocol.TypeDirBrowseResp, payload)
-	if err != nil {
-		log.Printf("create directory browse response failed: %v", err)
-		return
-	}
-	resp.ID = msg.ID
-
-	if h.send == nil {
-		return
-	}
-	if err := h.send(*resp); err != nil {
-		log.Printf("send directory browse response failed: %v", err)
-	}
-}
-
-func (h *Handler) handleDirSizeReq(msg protocol.Message) {
-	req, err := protocol.ParsePayload[protocol.DirSizeReqPayload](&msg)
-	if err != nil {
-		log.Printf("parse directory size request failed: %v", err)
-		return
-	}
-
-	size, sizeErr := h.dirSizeFunc("/", req.Path)
-	payload := protocol.DirSizeRespPayload{
-		Path: req.Path,
-		Size: size,
-	}
-	if sizeErr != nil {
-		payload.Error = sizeErr.Error()
-	}
-
-	resp, err := protocol.NewMessage(protocol.TypeDirSizeResp, payload)
-	if err != nil {
-		log.Printf("create directory size response failed: %v", err)
-		return
-	}
-	resp.ID = msg.ID
-
-	if h.send == nil {
-		return
-	}
-	if err := h.send(*resp); err != nil {
-		log.Printf("send directory size response failed: %v", err)
-	}
 }
 
 func (h *Handler) handleVersionInfo(msg protocol.Message) {
@@ -1498,11 +1407,7 @@ func (h *Handler) handleVersionInfo(msg protocol.Message) {
 		return
 	}
 	log.Printf("master version %s differs from agent version %s, starting update", info.Version, h.agentVersion)
-	go func() {
-		if err := h.updater.Update(info.Version, info.GitHubRepo); err != nil {
-			log.Printf("self-update to %s failed: %v", info.Version, err)
-		}
-	}()
+	h.requestUpdate(info.Version, info.GitHubRepo)
 }
 
 func (h *Handler) handleUpdateAgent(msg protocol.Message) {
@@ -1515,9 +1420,5 @@ func (h *Handler) handleUpdateAgent(msg protocol.Message) {
 		return
 	}
 	log.Printf("master requested update to %s", info.Version)
-	go func() {
-		if err := h.updater.Update(info.Version, info.GitHubRepo); err != nil {
-			log.Printf("self-update to %s failed: %v", info.Version, err)
-		}
-	}()
+	h.requestUpdate(info.Version, info.GitHubRepo)
 }

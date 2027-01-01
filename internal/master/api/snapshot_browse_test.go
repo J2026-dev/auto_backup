@@ -30,10 +30,10 @@ func TestSnapshotBrowseHappyPath(t *testing.T) {
 		assert.Equal(t, time.Second, timeout)
 		req, err := protocol.ParsePayload[protocol.SnapshotBrowseReqPayload](&msg)
 		require.NoError(t, err)
-		assert.Equal(t, "snap-1", req.SnapshotID)
+		assert.Equal(t, "abc123", req.SnapshotID)
 
 		resp, err := protocol.NewMessage(protocol.TypeSnapshotBrowseResp, protocol.SnapshotBrowseRespPayload{
-			SnapshotID: "snap-1",
+			SnapshotID: "abc123",
 			Entries: []protocol.SnapshotFileEntry{
 				{Path: "/etc/hosts", Type: "file", Size: 64},
 			},
@@ -48,7 +48,7 @@ func TestSnapshotBrowseHappyPath(t *testing.T) {
 	}
 
 	w := postSnapshotBrowseJSON(t, setup.router, "/api/agents/"+agent.ID+"/snapshot-browse", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -58,7 +58,7 @@ func TestSnapshotBrowseHappyPath(t *testing.T) {
 	require.NoError(t, err)
 	var body protocol.SnapshotBrowseRespPayload
 	require.NoError(t, json.Unmarshal(data, &body))
-	assert.Equal(t, "snap-1", body.SnapshotID)
+	assert.Equal(t, "abc123", body.SnapshotID)
 	assert.Equal(t, []protocol.SnapshotFileEntry{{Path: "/etc/hosts", Type: "file", Size: 64}}, body.Entries)
 }
 
@@ -67,7 +67,7 @@ func TestSnapshotBrowseOffline(t *testing.T) {
 	agent := createSnapshotBrowseAgent(t, setup.database, "offline")
 
 	w := postSnapshotBrowseJSON(t, setup.router, "/api/agents/"+agent.ID+"/snapshot-browse", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 
 	require.Equal(t, http.StatusBadGateway, w.Code)
@@ -80,7 +80,7 @@ func TestSnapshotBrowseMissingAgent(t *testing.T) {
 	setup := setupSnapshotBrowseAPI(t)
 
 	w := postSnapshotBrowseJSON(t, setup.router, "/api/agents/missing/snapshot-browse", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 
 	require.Equal(t, http.StatusNotFound, w.Code)
@@ -110,7 +110,7 @@ func TestSnapshotBrowseTimeout(t *testing.T) {
 	}
 
 	w := postSnapshotBrowseJSON(t, setup.router, "/api/agents/"+agent.ID+"/snapshot-browse", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 
 	require.Equal(t, http.StatusGatewayTimeout, w.Code)
@@ -125,7 +125,7 @@ func TestSnapshotBrowseAgentErrorPayload(t *testing.T) {
 	setup.hub.Add(agent.ID, nil)
 	setup.handler.sendAndWait = func(_ string, msg protocol.Message, _ time.Duration) (<-chan protocol.Message, error) {
 		resp, err := protocol.NewMessage(protocol.TypeSnapshotBrowseResp, protocol.SnapshotBrowseRespPayload{
-			SnapshotID: "snap-1",
+			SnapshotID: "abc123",
 			Error:      "snapshot not found",
 		})
 		require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestSnapshotBrowseAgentErrorPayload(t *testing.T) {
 	}
 
 	w := postSnapshotBrowseJSON(t, setup.router, "/api/agents/"+agent.ID+"/snapshot-browse", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 
 	require.Equal(t, http.StatusBadGateway, w.Code)
@@ -156,7 +156,7 @@ func TestSnapshotBrowseRejectsAgentWithoutCapability(t *testing.T) {
 	}
 
 	w := postSnapshotBrowseJSON(t, setup.router, "/api/agents/"+agent.ID+"/snapshot-browse", map[string]any{
-		"snapshot_id": "snap-1",
+		"snapshot_id": "abc123",
 	})
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
@@ -227,4 +227,37 @@ func markAgentCapabilities(t *testing.T, database *db.Database, agentID string, 
 	data, err := json.Marshal(map[string]any{"capabilities": capabilities})
 	require.NoError(t, err)
 	require.NoError(t, database.DB.Model(&db.Agent{}).Where("id = ?", agentID).Update("system_info", string(data)).Error)
+}
+
+func TestSnapshotBrowseValidatesResolvedIDsBeforeSending(t *testing.T) {
+	setup := setupSnapshotBrowseAPI(t)
+	agent := createSnapshotBrowseAgent(t, setup.database, "online")
+	markSnapshotBrowseCapability(t, setup.database, agent.ID)
+	setup.hub.Add(agent.ID, nil)
+	valid := db.Snapshot{AgentID: agent.ID, SnapshotID: "0123456789abcdef"}
+	invalid := db.Snapshot{AgentID: agent.ID, SnapshotID: "-r"}
+	require.NoError(t, setup.database.DB.Create(&valid).Error)
+	require.NoError(t, setup.database.DB.Create(&invalid).Error)
+	var sent []string
+	setup.handler.sendAndWait = func(_ string, msg protocol.Message, _ time.Duration) (<-chan protocol.Message, error) {
+		req, err := protocol.ParsePayload[protocol.SnapshotBrowseReqPayload](&msg)
+		require.NoError(t, err)
+		sent = append(sent, req.SnapshotID)
+		resp, err := protocol.NewMessage(protocol.TypeSnapshotBrowseResp, protocol.SnapshotBrowseRespPayload{SnapshotID: req.SnapshotID})
+		require.NoError(t, err)
+		ch := make(chan protocol.Message, 1)
+		ch <- *resp
+		return ch, nil
+	}
+	route := "/api/agents/" + agent.ID + "/snapshot-browse"
+	for _, id := range []string{"--help", "abc:/etc", "abc ", "snap-1", invalid.ID} {
+		w := postSnapshotBrowseJSON(t, setup.router, route, map[string]any{"snapshot_id": id})
+		require.Equal(t, http.StatusBadRequest, w.Code, id)
+	}
+	require.Empty(t, sent)
+	for _, id := range []string{valid.ID, "latest"} {
+		w := postSnapshotBrowseJSON(t, setup.router, route, map[string]any{"snapshot_id": id})
+		require.Equal(t, http.StatusOK, w.Code, id)
+	}
+	require.Equal(t, []string{valid.SnapshotID, "latest"}, sent)
 }

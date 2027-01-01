@@ -478,3 +478,35 @@ func (n *blockingNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 func (n *blockingNotifier) Type() string {
 	return "blocking"
 }
+
+func TestNotificationDestinationValidation(t *testing.T) {
+	for _, raw := range []string{
+		`{"url":"http://localhost.:8080"}`, `{"url":"https://[::ffff:127.0.0.1]"}`,
+		`{"url":"http://169.254.169.254/"}`, `{"url":"http://host.docker.internal"}`,
+		`{"url":"https://user:pass@hooks.lan/"}`, `{"url":"https://hooks.lan:65536"}`,
+		`{"url":"https://hooks.lan/#ignored"}`, `{"url":"https://hooks.lan/","headers":{"Host":"other"}}`,
+		`{"url":"https://hooks.lan/","headers":{"X-Key":"one","x-key":"two"}}`,
+	} {
+		_, err := NewNotifierFromConfig("webhook", json.RawMessage(raw))
+		require.Error(t, err, raw)
+	}
+	_, err := NewNotifierFromConfig("telegram", json.RawMessage(`{"bot_token":"token","chat_id":"chat","base_url":"http://127.0.0.1"}`))
+	require.Error(t, err)
+	_, err = NewNotifierFromConfig("telegram", json.RawMessage(`{"bot_token":"token","chat_id":"chat","base_url":"http://10.0.0.5:8081/api"}`))
+	require.NoError(t, err)
+	_, err = NewNotifierFromConfig("webhook", json.RawMessage(`{"url":"http://hooks:8080/path?sig=value"}`))
+	require.NoError(t, err)
+	cfg := validEmailConfig()
+	cfg.SMTPHost = "::1"
+	require.Error(t, ValidateEmailConfig(cfg))
+	cfg.SMTPHost = "mail.lan"
+	require.NoError(t, ValidateEmailConfig(cfg))
+}
+
+func TestNotificationDialerChecksResolvedAddresses(t *testing.T) {
+	check := notificationDialer(time.Second).ControlContext
+	for _, addr := range []string{"127.0.0.1:80", "[::1]:25", "[fe80::1]:80", "0.0.0.0:443", "169.254.169.254:80"} {
+		require.Error(t, check(t.Context(), "tcp", addr, nil), addr)
+	}
+	require.NoError(t, check(t.Context(), "tcp", "192.168.2.3:9000", nil))
+}

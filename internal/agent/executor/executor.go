@@ -13,10 +13,26 @@ import (
 )
 
 // pruneHardTimeout caps how long forget --prune may run. The prune phase uses
-// an independent context (not tied to task cancellation) so it is never killed
-// mid-operation, which would corrupt the repository. This timeout only guards
-// against an indefinitely hung prune.
+// an independent timeout to finish safely after ordinary task cancellation.
+// Explicit policy revocation, unlike a user stop, also withdraws credentials.
 const pruneHardTimeout = 2 * time.Hour
+
+type policyLifetimeKey struct{}
+
+// WithPolicyLifetime gives protected cleanup phases a separate revocation
+// signal. Ordinary cancel_task still cannot interrupt an in-flight prune.
+func WithPolicyLifetime(parent context.Context) (context.Context, context.CancelFunc) {
+	lifetime, revoke := context.WithCancel(parent)
+	return context.WithValue(lifetime, policyLifetimeKey{}, lifetime), revoke
+}
+
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	lifetime, ok := ctx.Value(policyLifetimeKey{}).(context.Context)
+	if !ok {
+		lifetime = context.Background()
+	}
+	return context.WithTimeout(lifetime, pruneHardTimeout)
+}
 
 type TaskResult struct {
 	Type       string         `json:"type"`
@@ -57,6 +73,7 @@ func (r TaskResult) ToProtocol(agentID string, startedAt time.Time) protocol.Tas
 
 type ExecutorConfig struct {
 	ConfigDir   string
+	CacheDir    string
 	RepoPath    string
 	BackupDirs  []string
 	Excludes    []string
@@ -121,6 +138,7 @@ func NewExecutor(cfg ExecutorConfig) *Executor {
 		runner = ResticRunner{
 			RcloneConfPath:  rcloneConfPath,
 			PasswordFile:    passwordFile,
+			CacheDir:        cfg.CacheDir,
 			RepoPath:        cfg.RepoPath,
 			RcloneExtraArgs: rcloneArgs,
 		}
@@ -208,7 +226,7 @@ func (e *Executor) RunBackupJobWithProgress(ctx context.Context, progressFn Prog
 		result.ErrorLog = "backup: " + err.Error()
 		return result
 	}
-	forgetCtx, cancelForget := context.WithTimeout(context.Background(), pruneHardTimeout)
+	forgetCtx, cancelForget := cleanupContext(ctx)
 	forgetErr := e.restic.RunForget(forgetCtx, e.retention)
 	cancelForget()
 	if forgetErr != nil {
@@ -288,11 +306,15 @@ func (e *Executor) RunMaintenanceJob(ctx context.Context, op MaintenanceOp) (res
 	result = TaskResult{Type: "maintenance", Status: "failed"}
 	defer func() { result.DurationMs = time.Since(start).Milliseconds() }()
 
+	if err := ctx.Err(); err != nil {
+		result.ErrorLog = err.Error()
+		return result
+	}
 	runCtx := ctx
 	if isDestructiveOp(op) {
-		// Destructive ops (repair snapshots / prune) must not be killed mid-run.
+		// Destructive ops (repair snapshots / prune) finish on ordinary cancellation.
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(context.Background(), pruneHardTimeout)
+		runCtx, cancel = cleanupContext(ctx)
 		defer cancel()
 	}
 

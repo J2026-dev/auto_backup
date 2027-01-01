@@ -134,31 +134,9 @@ func (h *NotificationHandler) Update(c *gin.Context) {
 		return
 	}
 
-	nextType := config.Type
-	if request.Type != nil {
-		nextType = *request.Type
-	}
-
-	currentConfig, ok := h.decryptNotificationConfigForRequest(c, config.Config)
+	nextType, nextConfig, ok := h.resolveNotification(c, config, request)
 	if !ok {
 		return
-	}
-
-	nextConfig := currentConfig
-	if request.Config != nil {
-		mergedConfig, err := preserveNotificationRedactedSecrets(config.Type, currentConfig, request.Config)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "decode notification config"})
-			return
-		}
-		configJSON, ok := marshalNotificationConfig(c, request.Config)
-		if mergedConfig != nil {
-			configJSON, ok = marshalNotificationConfig(c, mergedConfig)
-		}
-		if !ok {
-			return
-		}
-		nextConfig = configJSON
 	}
 
 	nextEvents := config.Events
@@ -170,9 +148,6 @@ func (h *NotificationHandler) Update(c *gin.Context) {
 		nextEvents = eventsJSON
 	}
 
-	if ok := validateNotificationConfig(c, nextType, json.RawMessage(nextConfig)); !ok {
-		return
-	}
 	if ok := validateNotificationEvents(c, nextEvents); !ok {
 		return
 	}
@@ -265,34 +240,8 @@ func (h *NotificationHandler) TestDraft(c *gin.Context) {
 		return
 	}
 
-	nextType := config.Type
-	if request.Type != nil {
-		nextType = *request.Type
-	}
-
-	currentConfig, ok := h.decryptNotificationConfigForRequest(c, config.Config)
+	nextType, nextConfig, ok := h.resolveNotification(c, config, request)
 	if !ok {
-		return
-	}
-
-	nextConfig := currentConfig
-	if request.Config != nil {
-		mergedConfig, err := preserveNotificationRedactedSecrets(config.Type, currentConfig, request.Config)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "decode notification config"})
-			return
-		}
-		configJSON, ok := marshalNotificationConfig(c, request.Config)
-		if mergedConfig != nil {
-			configJSON, ok = marshalNotificationConfig(c, mergedConfig)
-		}
-		if !ok {
-			return
-		}
-		nextConfig = configJSON
-	}
-
-	if ok := validateNotificationConfig(c, nextType, json.RawMessage(nextConfig)); !ok {
 		return
 	}
 
@@ -530,79 +479,105 @@ func (h *NotificationHandler) decryptNotificationConfig(ciphertext string) (stri
 	return "", err
 }
 
+// All webhook header values are opaque: custom authentication headers need
+// not follow a naming convention. Also mask legacy mixed-case JSON keys.
 func redactNotificationConfig(notificationType string, config map[string]any) map[string]any {
 	if config == nil {
 		return nil
 	}
-
 	redacted := cloneJSONMap(config)
-	switch notificationType {
-	case "telegram":
-		if _, ok := redacted["bot_token"]; ok {
-			redacted["bot_token"] = redactedSecretValue
-		}
-	case "webhook":
-		if _, ok := redacted["url"]; ok {
-			redacted["url"] = redactedSecretValue
-		}
-		headers, ok := redacted["headers"].(map[string]any)
-		if !ok {
-			return redacted
-		}
-		for key := range headers {
-			if isNotificationSecretHeader(key) {
-				headers[key] = redactedSecretValue
+	for key, value := range redacted {
+		if notificationType == "webhook" && strings.EqualFold(key, "headers") {
+			headers, _ := value.(map[string]any)
+			for name := range headers {
+				headers[name] = redactedSecretValue
 			}
-		}
-	case "email":
-		if _, ok := redacted["smtp_password"]; ok {
-			redacted["smtp_password"] = redactedSecretValue
+		} else if strings.EqualFold(key, "bot_token") || strings.EqualFold(key, "smtp_password") || strings.EqualFold(key, "url") {
+			redacted[key] = redactedSecretValue
 		}
 	}
 	return redacted
 }
 
-func preserveNotificationRedactedSecrets(notificationType string, currentJSON string, nextConfig map[string]any) (map[string]any, error) {
-	if nextConfig == nil {
-		return nil, nil
+// Updates and test drafts must make the same decision before storing or sending.
+func (h *NotificationHandler) resolveNotification(c *gin.Context, saved db.NotificationConfig, request updateNotificationRequest) (string, string, bool) {
+	kind := saved.Type
+	if request.Type != nil {
+		kind = *request.Type
 	}
-
-	var currentConfig map[string]any
-	if err := json.Unmarshal([]byte(currentJSON), &currentConfig); err != nil {
-		return nil, err
+	current, ok := h.decryptNotificationConfigForRequest(c, saved.Config)
+	if !ok {
+		return "", "", false
 	}
+	next := current
+	if request.Config != nil {
+		draft := cloneJSONMap(request.Config)
+		if kind == saved.Type {
+			var previous map[string]any
+			if err := json.Unmarshal([]byte(current), &previous); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "decode notification config"})
+				return "", "", false
+			}
+			if !restoreNotificationSecrets(kind, previous, draft) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "re-enter credentials for this notification target"})
+				return "", "", false
+			}
+		}
+		next, ok = marshalNotificationConfig(c, draft)
+		if !ok {
+			return "", "", false
+		}
+	} else if kind != saved.Type {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "new notification config required"})
+		return "", "", false
+	}
+	return kind, next, validateNotificationConfig(c, kind, json.RawMessage(next))
+}
 
-	merged := cloneJSONMap(nextConfig)
-	switch notificationType {
+func restoreNotificationSecrets(kind string, current, draft map[string]any) bool {
+	reused := false
+	restore := func(previous, next map[string]any, key string) bool {
+		if next[key] != redactedSecretValue {
+			return true
+		}
+		value, ok := previous[key].(string)
+		if !ok || value == redactedSecretValue {
+			return false
+		}
+		next[key] = value
+		reused = true
+		return true
+	}
+	switch kind {
 	case "telegram":
-		if merged["bot_token"] == redactedSecretValue {
-			if currentValue, ok := currentConfig["bot_token"]; ok {
-				merged["bot_token"] = currentValue
-			}
-		}
-	case "webhook":
-		if merged["url"] == redactedSecretValue {
-			if currentValue, ok := currentConfig["url"]; ok {
-				merged["url"] = currentValue
-			}
-		}
-		currentHeaders, _ := currentConfig["headers"].(map[string]any)
-		nextHeaders, _ := merged["headers"].(map[string]any)
-		for key, value := range nextHeaders {
-			if value == redactedSecretValue && isNotificationSecretHeader(key) {
-				if currentValue, ok := currentHeaders[key]; ok {
-					nextHeaders[key] = currentValue
-				}
-			}
+		if !restore(current, draft, "bot_token") {
+			return false
 		}
 	case "email":
-		if merged["smtp_password"] == redactedSecretValue {
-			if currentValue, ok := currentConfig["smtp_password"]; ok {
-				merged["smtp_password"] = currentValue
+		if !restore(current, draft, "smtp_password") {
+			return false
+		}
+	case "webhook":
+		if !restore(current, draft, "url") {
+			return false
+		}
+		oldHeaders, _ := current["headers"].(map[string]any)
+		headers, _ := draft["headers"].(map[string]any)
+		for key := range headers {
+			if !restore(oldHeaders, headers, key) {
+				return false
 			}
 		}
 	}
-	return merged, nil
+	if !reused {
+		return true
+	}
+	before, err := json.Marshal(current)
+	if err != nil {
+		return false
+	}
+	after, err := json.Marshal(draft)
+	return err == nil && notify.SameCredentialTarget(kind, before, after)
 }
 
 func cloneJSONMap(value map[string]any) map[string]any {
@@ -615,16 +590,6 @@ func cloneJSONMap(value map[string]any) map[string]any {
 		clone[key] = item
 	}
 	return clone
-}
-
-func isNotificationSecretHeader(name string) bool {
-	normalized := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
-	switch normalized {
-	case "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "x-access-token", "x-webhook-secret", "x-signature", "x-hub-signature", "x-hub-signature-256":
-		return true
-	default:
-		return strings.Contains(normalized, "token") || strings.Contains(normalized, "secret") || strings.Contains(normalized, "api-key")
-	}
 }
 
 func bindStrictJSON(c *gin.Context, target any) error {

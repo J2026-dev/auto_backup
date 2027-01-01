@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Play, RotateCcw, Info, CheckCircle2, AlertCircle, ChevronDown, ChevronUp, RefreshCw } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { toast } from "sonner";
+import { SnapshotMetadata } from "@/components/snapshot-metadata";
 import { Snapshot } from "@/types/snapshot";
 import { MaintenanceOperation, MaintenanceOperationInfo, MAINTENANCE_OPERATIONS } from "@/types/maintenance";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -253,6 +254,7 @@ export function NodeDetailPage() {
                   <TableHead>ID</TableHead>
                   <TableHead>时间</TableHead>
                   <TableHead>路径</TableHead>
+                  <TableHead>主机 / 用户及大小</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
               </TableHeader>
@@ -261,7 +263,8 @@ export function NodeDetailPage() {
                   <TableRow key={s.id}>
                     <TableCell className="font-mono text-xs">{s.id.substring(0, 8)}</TableCell>
                     <TableCell className="text-xs">{safeFormatDate(s.time, "yyyy-MM-dd HH:mm:ss")}</TableCell>
-                    <TableCell className="text-xs truncate max-w-[300px]">{(s.paths ?? []).join(", ")}</TableCell>
+                    <TableCell className="text-xs truncate max-w-[300px]">{(s.paths ?? []).join(", ") || "—"}</TableCell>
+                    <TableCell><SnapshotMetadata snapshot={s} /></TableCell>
                     <TableCell className="text-right">
                       <Button variant="ghost" size="sm" className="text-primary" onClick={() => handleRestoreClick(s)}>
                         <RotateCcw className="mr-1 h-3 w-3" />
@@ -269,7 +272,7 @@ export function NodeDetailPage() {
                       </Button>
                     </TableCell>
                   </TableRow>
-                )) || <TableRow><TableCell colSpan={4} className="text-center py-4">暂无快照</TableCell></TableRow>}
+                )) || <TableRow><TableCell colSpan={5} className="text-center py-4">暂无快照</TableCell></TableRow>}
               </TableBody>
             </Table>
           </Card>

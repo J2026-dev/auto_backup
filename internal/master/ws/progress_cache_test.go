@@ -1,8 +1,11 @@
 package ws
 
 import (
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,4 +145,43 @@ func TestBackupProgressCacheZeroValueIsUsable(t *testing.T) {
 	progress := cache.Get("agent-1", "msg-1")
 	require.NotNil(t, progress)
 	assert.Equal(t, "backup", progress.Phase)
+}
+
+func TestBackupProgressCacheEvictionAndExpiry(t *testing.T) {
+	now := time.Unix(1, 0)
+	cache := NewBackupProgressCache()
+	cache.now = func() time.Time { return now }
+	payload := &protocol.BackupProgressPayload{Phase: "backup"}
+	for i := 0; i < maxBackupProgressEntries; i++ {
+		cache.Set("a", strconv.Itoa(i), payload)
+	}
+	now = now.Add(backupProgressTTL / 2)
+	cache.Set("a", "0", payload)
+	cache.Set("a", "new", payload)
+	require.Len(t, cache.progress, maxBackupProgressEntries)
+	require.Nil(t, cache.Get("a", "1"))
+	require.NotNil(t, cache.Get("a", "2"))
+	now = now.Add(backupProgressTTL / 2)
+	require.Nil(t, cache.Get("a", "2")) // reading did not extend the TTL
+	require.NotNil(t, cache.Get("a", "0"))
+	require.Len(t, cache.progress, 2)
+	now = now.Add(backupProgressTTL / 2)
+	require.Nil(t, cache.Get("a", "new"))
+	require.Empty(t, cache.progress)
+	require.Zero(t, cache.byUpdate.Len())
+}
+
+func TestBackupProgressCacheAdmission(t *testing.T) {
+	cache := NewBackupProgressCache(func(a, m string) bool { return a == "a" && m == "active" })
+	payload := &protocol.BackupProgressPayload{Phase: "backup"}
+	cache.Set("a", "random", payload)
+	cache.Set("other", "active", payload)
+	cache.Set("a", "active", &protocol.BackupProgressPayload{AgentID: "other"})
+	cache.Set("a", "active", &protocol.BackupProgressPayload{CurrentFile: strings.Repeat("x", 8193)})
+	require.Empty(t, cache.progress)
+	cache.Set("a", "active", payload)
+	require.Equal(t, "a", cache.Get("a", "active").AgentID)
+	cache.DeleteAgent("a")
+	require.Empty(t, cache.progress)
+	require.Zero(t, cache.byUpdate.Len())
 }

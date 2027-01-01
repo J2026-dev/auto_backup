@@ -2,9 +2,12 @@ name: auto_backup
 services:
   auto_backup:
     container_name: auto_backup
-    image: ghcr.io/j2026-dev/auto_backup:latest
+    image: ghcr.io/j2026-dev/auto_backup:v0.1.1
+    environment:
+      AUTO_BACKUP_TRUSTED_PROXIES: ${AUTO_BACKUP_TRUSTED_PROXIES:-}
+      AUTO_BACKUP_METRICS_TOKEN: ${AUTO_BACKUP_METRICS_TOKEN:-}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./data:/data
     restart: unless-stopped

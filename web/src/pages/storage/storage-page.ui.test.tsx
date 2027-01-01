@@ -26,6 +26,7 @@ function setup() {
   const requests: { path: string; body: unknown }[] = [];
   const storage = [{ ...saved, id: "bucket", name: "Bucket", rclone_type: "s3", rclone_config: {} }, saved];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (path === "/api/auth/check") return Response.json({ authenticated: true, csrf_token: "test-csrf" });
     if (init.method === "POST" || init.method === "PUT") {
       const body = init.body ? JSON.parse(String(init.body)) : undefined;
       requests.push({ path, body });

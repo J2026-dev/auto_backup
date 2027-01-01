@@ -118,7 +118,7 @@ func TestAgentCRUD(t *testing.T) {
 
 	agent := Agent{
 		Name:        "Tokyo-1",
-		EnrollToken: "ek_test123",
+		EnrollToken: TokenDigest("ek_test123"),
 		Status:      "offline",
 		LastSeenAt:  &now,
 		SystemInfo:  `{"os":"linux","arch":"amd64"}`,
@@ -129,7 +129,7 @@ func TestAgentCRUD(t *testing.T) {
 	var found Agent
 	require.NoError(t, database.DB.First(&found, "id = ?", agent.ID).Error)
 	assert.Equal(t, "Tokyo-1", found.Name)
-	assert.Equal(t, "ek_test123", found.EnrollToken)
+	assert.Equal(t, TokenDigest("ek_test123"), found.EnrollToken)
 
 	require.NoError(t, database.DB.Model(&found).Update("status", "online").Error)
 
@@ -389,25 +389,25 @@ func TestNotificationConfigCRUD(t *testing.T) {
 func TestAgentByEnrollToken(t *testing.T) {
 	database := setupTestDB(t)
 
-	agent := Agent{Name: "Tokyo-1", EnrollToken: "ek_unique_token", Status: "offline"}
+	agent := Agent{Name: "Tokyo-1", EnrollToken: TokenDigest("ek_unique_token"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 
 	var found Agent
-	err := database.DB.Where("enroll_token = ?", "ek_unique_token").First(&found).Error
+	err := database.DB.Where("enroll_token = ?", TokenDigest("ek_unique_token")).First(&found).Error
 	require.NoError(t, err)
 	assert.Equal(t, agent.ID, found.ID)
 
-	err = database.DB.Where("enroll_token = ?", "ek_nonexistent").First(&Agent{}).Error
+	err = database.DB.Where("enroll_token = ?", TokenDigest("ek_nonexistent")).First(&Agent{}).Error
 	assert.Error(t, err)
 }
 
 func TestAgentEnrollTokenUniqueWhenNonEmpty(t *testing.T) {
 	database := setupTestDB(t)
 
-	first := Agent{Name: "Tokyo-1", EnrollToken: "ek_duplicate", Status: "offline"}
+	first := Agent{Name: "Tokyo-1", EnrollToken: TokenDigest("ek_duplicate"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&first).Error)
 
-	duplicate := Agent{Name: "Tokyo-2", EnrollToken: "ek_duplicate", Status: "offline"}
+	duplicate := Agent{Name: "Tokyo-2", EnrollToken: TokenDigest("ek_duplicate"), Status: "offline"}
 	err := database.DB.Create(&duplicate).Error
 
 	require.Error(t, err)
@@ -416,10 +416,10 @@ func TestAgentEnrollTokenUniqueWhenNonEmpty(t *testing.T) {
 func TestAgentAgentTokenUniqueWhenNonEmpty(t *testing.T) {
 	database := setupTestDB(t)
 
-	first := Agent{Name: "Tokyo-1", AgentToken: "ak_duplicate", Status: "online"}
+	first := Agent{Name: "Tokyo-1", AgentToken: TokenDigest("ak_duplicate"), Status: "online"}
 	require.NoError(t, database.DB.Create(&first).Error)
 
-	duplicate := Agent{Name: "Tokyo-2", AgentToken: "ak_duplicate", Status: "online"}
+	duplicate := Agent{Name: "Tokyo-2", AgentToken: TokenDigest("ak_duplicate"), Status: "online"}
 	err := database.DB.Create(&duplicate).Error
 
 	require.Error(t, err)

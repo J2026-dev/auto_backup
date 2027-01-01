@@ -8,11 +8,15 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,7 +49,6 @@ var (
 )
 
 func NewUpdater(config Config) *Updater {
-	config.GitHubProxy = strings.TrimRight(strings.TrimSpace(config.GitHubProxy), "/")
 	if config.Arch == "" {
 		config.Arch = runtime.GOARCH
 	}
@@ -113,21 +116,26 @@ func (u *Updater) Update(targetVersion, githubRepo string) error {
 	}
 	defer u.mu.Unlock()
 
-	repo := githubRepo
-	if repo == "" {
-		repo = u.config.GitHubRepo
+	repo := u.config.GitHubRepo
+	if !repositoryName.MatchString(repo) || (githubRepo != "" && !strings.EqualFold(repo, githubRepo)) {
+		return fmt.Errorf("unexpected update repository %q", githubRepo)
 	}
-	if repo == "" || (u.config.GitHubRepo != "" && !strings.EqualFold(repo, u.config.GitHubRepo)) {
-		return fmt.Errorf("unexpected update repository %q", repo)
-	}
-	if targetVersion == "" || strings.ContainsAny(targetVersion, "/?#") || targetVersion == ".." || targetVersion == "." {
+	if !releaseComponent.MatchString(targetVersion) {
 		return fmt.Errorf("invalid release tag %q", targetVersion)
 	}
+	if !releaseComponent.MatchString(u.config.Arch) {
+		return fmt.Errorf("invalid release architecture")
+	}
+	if proxy := u.config.GitHubProxy; proxy != "" && !validGitHubProxy(proxy) {
+		return fmt.Errorf("invalid GitHub proxy: expected HTTPS base URL (HTTP only for loopback development)")
+	}
 
+	// Never let a configured prefix supply both the executable and its digest.
+	checksumsURL := releaseBaseURL(repo, targetVersion) + "checksums.txt"
 	downloadURL := u.buildDownloadURL(repo, targetVersion)
 	log.Printf("self-update: downloading %s from %s", targetVersion, repo)
 
-	tmpPath, err := u.download(downloadURL)
+	tmpPath, err := u.download(downloadURL, checksumsURL)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", targetVersion, err)
 	}
@@ -150,17 +158,80 @@ func (u *Updater) Update(targetVersion, githubRepo string) error {
 	return nil
 }
 
+var (
+	repositoryName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	releaseComponent = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+	proxyHostname    = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
+	proxyPath        = regexp.MustCompile(`^(/[a-zA-Z0-9._~-]+)*$`)
+)
+
+func validGitHubProxy(raw string) bool {
+	if strings.ContainsAny(raw, "?#%\\") {
+		return false
+	}
+	base, err := url.Parse(raw)
+	if err != nil || base.User != nil || base.Hostname() == "" || strings.HasSuffix(base.Host, ":") {
+		return false
+	}
+	if port := base.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || len(port) > 5 {
+			return false
+		}
+	}
+	host := base.Hostname()
+	if strings.HasPrefix(base.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() {
+			return false
+		}
+	} else if !proxyHostname.MatchString(host) {
+		return false
+	}
+	prefix := strings.TrimRight(base.Path, "/")
+	if !proxyPath.MatchString(prefix) || (prefix != "" && path.Clean(prefix) != prefix) {
+		return false
+	}
+	return base.Scheme == "https" || (base.Scheme == "http" && loopbackHost(host))
+}
+
+func loopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func releaseBaseURL(repo, version string) string {
+	return fmt.Sprintf("https://github.com/%s/releases/download/%s/", repo, version)
+}
+
 func (u *Updater) buildDownloadURL(repo, version string) string {
-	assetName := fmt.Sprintf("auto_backup-agent-linux-%s", u.config.Arch)
-	rawURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", repo, version, assetName)
+	rawURL := releaseBaseURL(repo, version) + "auto_backup-agent-linux-" + u.config.Arch
 	if u.config.GitHubProxy != "" {
-		return fmt.Sprintf("%s/%s", u.config.GitHubProxy, rawURL)
+		return strings.TrimRight(u.config.GitHubProxy, "/") + "/" + rawURL
 	}
 	return rawURL
 }
 
-func (u *Updater) fetch(url string) (io.ReadCloser, error) {
-	resp, err := u.httpClient.Get(url)
+func (u *Updater) fetch(raw string) (io.ReadCloser, error) {
+	req, err := http.NewRequest(http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	if req.URL.User != nil || req.URL.Hostname() == "" || (req.URL.Scheme != "https" && !(req.URL.Scheme == "http" && loopbackHost(req.URL.Hostname()))) {
+		return nil, fmt.Errorf("invalid download URL")
+	}
+	client := *u.httpClient
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		// The HTTP exception applies only to an explicitly configured local
+		// endpoint, never to a redirect (including redirects to loopback).
+		if next.URL.Scheme != "https" || next.URL.User != nil || next.URL.Hostname() == "" || len(via) > 5 {
+			return fmt.Errorf("refused download redirect")
+		}
+		if u.httpClient.CheckRedirect != nil {
+			return u.httpClient.CheckRedirect(next, via)
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -171,28 +242,39 @@ func (u *Updater) fetch(url string) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
-func (u *Updater) releaseChecksum(url string) (string, error) {
-	asset := path.Base(url)
-	body, err := u.fetch(strings.TrimSuffix(url, asset) + "checksums.txt")
+func (u *Updater) releaseChecksum(checksumsURL, asset string) (string, error) {
+	body, err := u.fetch(checksumsURL)
 	if err != nil {
 		return "", fmt.Errorf("fetch checksums.txt: %w", err)
 	}
 	defer body.Close()
-	scanner := bufio.NewScanner(io.LimitReader(body, 64<<10))
+	limited := &io.LimitedReader{R: body, N: (64 << 10) + 1}
+	scanner := bufio.NewScanner(limited)
+	var expected string
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) == 2 && fields[1] == asset && len(fields[0]) == sha256.Size*2 {
-			return fields[0], nil
+		if len(fields) == 2 && fields[1] == asset {
+			digest, err := hex.DecodeString(fields[0])
+			if err != nil || len(digest) != sha256.Size || expected != "" {
+				return "", fmt.Errorf("invalid or duplicate checksum for %s", asset)
+			}
+			expected = fields[0]
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return "", err
 	}
-	return "", fmt.Errorf("missing checksum for %s", asset)
+	if limited.N == 0 {
+		return "", fmt.Errorf("checksums.txt too large")
+	}
+	if expected == "" {
+		return "", fmt.Errorf("missing checksum for %s", asset)
+	}
+	return expected, nil
 }
 
-func (u *Updater) download(url string) (string, error) {
-	expected, err := u.releaseChecksum(url)
+func (u *Updater) download(url, checksumsURL string) (string, error) {
+	expected, err := u.releaseChecksum(checksumsURL, path.Base(url))
 	if err != nil {
 		return "", err
 	}

@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"regexp"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -57,7 +58,7 @@ func (h *RestoreHandler) Restore(c *gin.Context) {
 		writeErrorResponse(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	snapshotID, ok := h.resolveSnapshotID(c, agentID, request.SnapshotID)
+	snapshotID, ok := resolveSnapshotID(c, h.DB, agentID, request.SnapshotID)
 	if !ok {
 		return
 	}
@@ -134,18 +135,28 @@ func (h *RestoreHandler) Restore(c *gin.Context) {
 	})
 }
 
-func (h *RestoreHandler) resolveSnapshotID(c *gin.Context, agentID string, requestedID string) (string, bool) {
-	var snapshot db.Snapshot
-	err := h.DB.DB.WithContext(contextFromGin(c)).
-		Where("agent_id = ? AND (id = ? OR snapshot_id = ?)", agentID, requestedID, requestedID).
-		First(&snapshot).Error
-	if err == nil {
-		return snapshot.SnapshotID, true
-	}
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+// Snapshot rows normally use UUIDs. Allow older opaque row keys only for
+// lookup, never as a fallback selector for the agent.
+var snapshotRowKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+
+func resolveSnapshotID(c *gin.Context, database *db.Database, agentID, requestedID string) (string, bool) {
+	if protocol.ValidateSnapshotID(requestedID) == nil {
 		return requestedID, true
 	}
-	writeErrorResponse(c, http.StatusInternalServerError, "database error")
+	if snapshotRowKey.MatchString(requestedID) {
+		var snapshot db.Snapshot
+		err := database.DB.WithContext(contextFromGin(c)).
+			Select("snapshot_id").Where("agent_id = ? AND id = ?", agentID, requestedID).
+			Take(&snapshot).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErrorResponse(c, http.StatusInternalServerError, "database error")
+			return "", false
+		}
+		if err == nil && protocol.ValidateSnapshotID(snapshot.SnapshotID) == nil {
+			return snapshot.SnapshotID, true
+		}
+	}
+	writeErrorResponse(c, http.StatusBadRequest, "invalid snapshot ID")
 	return "", false
 }
 

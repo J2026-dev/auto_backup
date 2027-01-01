@@ -60,6 +60,7 @@ func (h *Handler) revokePolicyLocked(p *protocol.PolicyPushPayload, persisted bo
 	// Stop first, even if the disk is temporarily unwritable. Until the fence
 	// is durable, block queued tasks and reject old pushes in memory as well.
 	h.pendingRevocation = p
+	h.tasks.revokeAll()
 	h.removeScheduleLocked(p.AgentID)
 	var err error
 	if persisted {
@@ -132,7 +133,11 @@ func (h *Handler) scheduledJob(p *protocol.PolicyPushPayload, check bool) func()
 		if p == nil || h.scheduledPolicy != p {
 			return
 		}
-		err := h.tasks.Start("", taskTypeBackup, func(parent context.Context) {
+		kind := taskTypeBackup
+		if check {
+			kind = taskTypeMaintenance
+		}
+		err := h.tasks.start("", kind, p.PlainBackup, func(parent context.Context) {
 			h.configMu.Lock()
 			if h.scheduledPolicy != p {
 				h.configMu.Unlock()

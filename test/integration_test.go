@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,7 +20,12 @@ import (
 	"github.com/J2026-dev/auto_backup/internal/master/ws"
 )
 
-func setupFullServer(t *testing.T) *httptest.Server {
+type fullServer struct {
+	*httptest.Server
+	bootstrap string
+}
+
+func setupFullServer(t *testing.T) *fullServer {
 	t.Helper()
 
 	database, err := db.New(t.TempDir())
@@ -32,11 +40,16 @@ func setupFullServer(t *testing.T) *httptest.Server {
 		EventBus: bus,
 	})
 
-	return httptest.NewServer(router)
+	secret, err := os.ReadFile(filepath.Join(database.DataDir, "bootstrap.token"))
+	require.NoError(t, err)
+	return &fullServer{httptest.NewServer(router), strings.TrimSpace(string(secret))}
 }
 
-func doJSON(t *testing.T, server *httptest.Server, method, path string, body interface{}, cookies []*http.Cookie) *http.Response {
+func doJSON(t *testing.T, server *fullServer, method, path string, body interface{}, cookies []*http.Cookie) *http.Response {
 	t.Helper()
+	if path == "/api/auth/init" {
+		body.(map[string]string)["bootstrap_token"] = server.bootstrap
+	}
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -52,6 +65,13 @@ func doJSON(t *testing.T, server *httptest.Server, method, path string, body int
 		req.AddCookie(c)
 	}
 
+	if method != "GET" && len(cookies) > 0 {
+		resp := doJSON(t, server, "GET", "/api/auth/check", nil, cookies)
+		session := parseBody(t, resp)["data"].(map[string]any)
+		if csrf, ok := session["csrf_token"].(string); ok {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+	}
 	client := &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -220,14 +240,14 @@ func TestIntegration_DoubleInitBlocked(t *testing.T) {
 
 	resp := doJSON(t, server, "POST", "/api/auth/init", map[string]string{
 		"username": "admin",
-		"password": "password123",
+		"password": "password1234",
 	}, nil)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	parseBody(t, resp)
 
 	resp = doJSON(t, server, "POST", "/api/auth/init", map[string]string{
 		"username": "admin2",
-		"password": "password456",
+		"password": "password4567",
 	}, nil)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	result := parseBody(t, resp)
@@ -241,7 +261,7 @@ func TestIntegration_InvalidSessionRejected(t *testing.T) {
 	// Init first
 	resp := doJSON(t, server, "POST", "/api/auth/init", map[string]string{
 		"username": "admin",
-		"password": "password123",
+		"password": "password1234",
 	}, nil)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	parseBody(t, resp)
@@ -260,7 +280,7 @@ func TestIntegration_RegenerateTokenAndReEnroll(t *testing.T) {
 	// Init + login
 	resp := doJSON(t, server, "POST", "/api/auth/init", map[string]string{
 		"username": "admin",
-		"password": "password123",
+		"password": "password1234",
 	}, nil)
 	sessionCookie := getSessionCookie(resp)
 	parseBody(t, resp)

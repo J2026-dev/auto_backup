@@ -41,6 +41,7 @@ func setupTestAgents(t *testing.T) testAgentsSetup {
 	router.GET("/api/agents/:id", handler.Get)
 	router.DELETE("/api/agents/:id", handler.Delete)
 	router.POST("/api/agents/:id/regenerate-token", handler.RegenerateToken)
+	router.GET("/api/agents/:id/install-token", handler.GetInstallToken)
 	router.POST("/api/agent/enroll", handler.Enroll)
 
 	return testAgentsSetup{
@@ -171,7 +172,7 @@ func TestCreateAgent(t *testing.T) {
 	var agent db.Agent
 	require.NoError(t, setup.database.DB.First(&agent, "id = ?", id).Error)
 	assert.Equal(t, "Tokyo-1", agent.Name)
-	assert.Equal(t, enrollToken, agent.EnrollToken)
+	assert.Equal(t, db.TokenDigest(enrollToken), agent.EnrollToken)
 	assert.Empty(t, agent.AgentToken)
 	assert.Equal(t, "offline", agent.Status)
 }
@@ -204,7 +205,7 @@ func TestCreateAgent_RetriesEnrollTokenCollision(t *testing.T) {
 	expectedToken := repeatedToken("ek_", 1)
 	require.NoError(t, setup.database.DB.Create(&db.Agent{
 		Name:        "Existing",
-		EnrollToken: duplicateToken,
+		EnrollToken: db.TokenDigest(duplicateToken),
 		Status:      "offline",
 	}).Error)
 
@@ -362,7 +363,7 @@ func TestRegenerateToken(t *testing.T) {
 
 	var agent db.Agent
 	require.NoError(t, setup.database.DB.First(&agent, "id = ?", id).Error)
-	assert.Equal(t, newToken, agent.EnrollToken)
+	assert.Equal(t, db.TokenDigest(newToken), agent.EnrollToken)
 	assert.Empty(t, agent.AgentToken)
 }
 
@@ -411,7 +412,7 @@ func TestRegenerateToken_RetriesEnrollTokenCollision(t *testing.T) {
 	expectedToken := repeatedToken("ek_", 1)
 	require.NoError(t, setup.database.DB.Create(&db.Agent{
 		Name:        "Existing",
-		EnrollToken: duplicateToken,
+		EnrollToken: db.TokenDigest(duplicateToken),
 		Status:      "offline",
 	}).Error)
 	target := createTestAgent(t, setup.router, "Tokyo-1")
@@ -468,7 +469,7 @@ func TestEnrollAgent(t *testing.T) {
 	var agent db.Agent
 	require.NoError(t, setup.database.DB.First(&agent, "id = ?", id).Error)
 	assert.Empty(t, agent.EnrollToken)
-	assert.Equal(t, agentToken, agent.AgentToken)
+	assert.Equal(t, db.TokenDigest(agentToken), agent.AgentToken)
 	assert.Equal(t, systemInfo, agent.SystemInfo)
 }
 
@@ -510,11 +511,13 @@ func TestEnrollAgent_ConcurrentTokenUseAtomic(t *testing.T) {
 	close(responses)
 
 	successes := 0
+	var issued string
 	rejections := 0
 	for w := range responses {
 		switch w.Code {
 		case http.StatusOK:
 			successes++
+			issued = parseJSON(t, w)["data"].(map[string]any)["agent_token"].(string)
 		case http.StatusUnauthorized, http.StatusConflict:
 			rejections++
 		default:
@@ -528,7 +531,8 @@ func TestEnrollAgent_ConcurrentTokenUseAtomic(t *testing.T) {
 	var agent db.Agent
 	require.NoError(t, setup.database.DB.First(&agent, "id = ?", id).Error)
 	assert.Empty(t, agent.EnrollToken)
-	assert.True(t, strings.HasPrefix(agent.AgentToken, "ak_"))
+	require.NotEmpty(t, issued)
+	assert.Equal(t, db.TokenDigest(issued), agent.AgentToken)
 }
 
 func TestEnrollAgent_TokenGenerationFailure(t *testing.T) {
@@ -555,7 +559,7 @@ func TestEnrollAgent_RetriesAgentTokenCollision(t *testing.T) {
 	expectedToken := repeatedToken("ak_", 1)
 	require.NoError(t, setup.database.DB.Create(&db.Agent{
 		Name:       "Existing",
-		AgentToken: duplicateToken,
+		AgentToken: db.TokenDigest(duplicateToken),
 		Status:     "offline",
 	}).Error)
 	created := createTestAgent(t, setup.router, "Tokyo-1")
@@ -609,8 +613,8 @@ func TestEnrollAgent_AlreadyEnrolledTokenReturnsConflict(t *testing.T) {
 	setup := setupTestAgents(t)
 	require.NoError(t, setup.database.DB.Create(&db.Agent{
 		Name:        "Tokyo-1",
-		EnrollToken: "ek_used",
-		AgentToken:  "ak_existing",
+		EnrollToken: db.TokenDigest("ek_used"),
+		AgentToken:  db.TokenDigest("ak_existing"),
 		Status:      "offline",
 	}).Error)
 

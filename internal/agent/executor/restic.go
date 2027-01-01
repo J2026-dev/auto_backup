@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/J2026-dev/auto_backup/pkg/protocol"
 )
 
 type MaintenanceOp string
@@ -196,6 +198,9 @@ func (r ResticRunner) buildRestoreCmdWithIncludes(snapshotID, targetPath string,
 }
 
 func (r ResticRunner) buildRestoreCmdWithIncludesChecked(ctx context.Context, snapshotID, targetPath string, includePaths []string) (*exec.Cmd, error) {
+	if err := protocol.ValidateSnapshotID(snapshotID); err != nil {
+		return nil, err
+	}
 	if err := validateRestoreIncludePaths(includePaths); err != nil {
 		return nil, err
 	}
@@ -275,8 +280,9 @@ func (r ResticRunner) buildSnapshotsCmdContext(ctx context.Context) *exec.Cmd {
 }
 
 func (r ResticRunner) buildLsSnapshotCmdContext(ctx context.Context, snapshotID string, paths ...string) *exec.Cmd {
-	args := []string{"ls", snapshotID, "--json"}
+	args := []string{"ls", "--json"}
 	args = append(args, r.baseReadOnlyArgs()...)
+	args = append(args, "--", snapshotID)
 	for _, p := range paths {
 		if p != "" {
 			args = append(args, p)
@@ -292,11 +298,12 @@ func (r ResticRunner) buildStatsCmdContext(ctx context.Context) *exec.Cmd {
 }
 
 func (r ResticRunner) buildRestoreCmdWithIncludesContext(ctx context.Context, snapshotID, targetPath string, includePaths []string) *exec.Cmd {
-	args := []string{"restore", snapshotID, "--target", targetPath}
+	args := []string{"restore", "--target", targetPath}
 	for _, p := range includePaths {
 		args = append(args, "--include", p)
 	}
 	args = append(args, r.baseReadOnlyArgs()...)
+	args = append(args, "--", snapshotID)
 	return r.command(ctx, args...)
 }
 
@@ -587,6 +594,9 @@ func (r ResticRunner) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error)
 }
 
 func (r ResticRunner) LsSnapshot(ctx context.Context, snapshotID string, paths ...string) ([]SnapshotFileEntry, error) {
+	if err := protocol.ValidateSnapshotID(snapshotID); err != nil {
+		return nil, err
+	}
 	cmd := r.buildLsSnapshotCmdContext(ctx, snapshotID, paths...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

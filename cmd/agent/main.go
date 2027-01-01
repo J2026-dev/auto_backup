@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -163,9 +164,20 @@ func runClient(ctx context.Context, cfg *AgentConfig) error {
 		sendHeartbeat()
 		handler.FlushPendingResults()
 	})
-	go connect.RunHeartbeat(ctx, client, collector, 0)
+	heartbeatDone := make(chan struct{})
+	go func() { defer close(heartbeatDone); connect.RunHeartbeat(ctx, client, collector, 0) }()
+	// Freeze admission on signal, not after the websocket dispatcher has
+	// finished. Disconnected terminal results are persisted by the handler.
+	drained := make(chan error, 1)
+	context.AfterFunc(ctx, func() {
+		// Allow an in-flight protected restic operation its two-hour hard limit.
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Hour+time.Minute)
+		defer cancel()
+		drained <- handler.Shutdown(drainCtx)
+	})
 	client.Run(ctx)
-	return nil
+	<-heartbeatDone
+	return <-drained
 }
 
 func loadConfig(path string) (*AgentConfig, error) {

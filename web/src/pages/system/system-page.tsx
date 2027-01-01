@@ -1,6 +1,8 @@
 import { useState, useRef } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { changePassword, exportSystemData, importSystemData, confirmImport, ImportValidationResult, getSystemVersion } from "@/services/system";
+import { passwordHint, validNewPassword } from "@/lib/password";
+import { apiFetch } from "@/services/http";
 import { checkHealth, checkReady } from "@/services/health";
 import { listAgents } from "@/services/agents";
 import { downloadDiagnosticBundle } from "@/services/diagnostic";
@@ -10,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ErrorPanel } from "@/components/error-panel";
-import { Download, ShieldCheck, CheckCircle2, Activity, Server, Database, KeyRound, FolderTree, AlertCircle, RefreshCw, Upload, ExternalLink, Loader2 } from "lucide-react";
+import { Download, ShieldCheck, Activity, Server, Database, KeyRound, FolderTree, AlertCircle, RefreshCw, Upload, ExternalLink, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { StatusBadge } from "@/components/status-badge";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -20,7 +22,6 @@ export function SystemPage() {
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [passwordSuccess, setPasswordSuccess] = useState(false);
   const [importResult, setImportResult] = useState<ImportValidationResult | null>(null);
   const [showImportConfirm, setShowImportConfirm] = useState(false);
   const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
@@ -50,14 +51,7 @@ export function SystemPage() {
 
   const passwordMutation = useMutation({
     mutationFn: changePassword,
-    onSuccess: () => {
-      setPasswordSuccess(true);
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      toast.success("密码修改成功");
-      setTimeout(() => setPasswordSuccess(false), 3000);
-    },
+    gcTime: 0,
     onError: (error: any) => {
       toast.error("修改密码失败", { description: error.message });
     }
@@ -105,7 +99,7 @@ export function SystemPage() {
       toast.success("导入已确认，Master 正在重启...");
       const poll = setInterval(async () => {
         try {
-          const res = await fetch("/health");
+          const res = await apiFetch("/health");
           if (res.ok) {
             clearInterval(poll);
             window.location.reload();
@@ -150,6 +144,11 @@ export function SystemPage() {
 
   const handlePasswordSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (passwordMutation.isPending) return;
+    if (!validNewPassword(newPassword)) {
+      toast.error(passwordHint);
+      return;
+    }
     if (newPassword !== confirmPassword) {
       toast.error("新密码不匹配");
       return;
@@ -260,20 +259,15 @@ export function SystemPage() {
         <Card>
           <CardHeader>
             <CardTitle>修改密码</CardTitle>
-            <CardDescription>定期修改密码以确保账户安全。</CardDescription>
+            <CardDescription>{passwordHint}，修改后需重新登录。</CardDescription>
           </CardHeader>
           <form onSubmit={handlePasswordSubmit}>
             <CardContent className="space-y-4">
               <ErrorPanel error={passwordMutation.error as any} />
-              {passwordSuccess && (
-                <div className="flex items-center gap-2 text-green-600 text-sm font-medium bg-green-50 p-3 rounded border border-green-200">
-                  <CheckCircle2 className="h-4 w-4" /> 密码修改成功
-                </div>
-              )}
               <div className="space-y-2">
                 <Label htmlFor="current">当前密码</Label>
                 <Input
-                  id="current"
+                  id="current" autoComplete="current-password"
                   type="password"
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
@@ -283,7 +277,7 @@ export function SystemPage() {
               <div className="space-y-2">
                 <Label htmlFor="new">新密码</Label>
                 <Input
-                  id="new"
+                  id="new" autoComplete="new-password"
                   type="password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
@@ -293,7 +287,7 @@ export function SystemPage() {
               <div className="space-y-2">
                 <Label htmlFor="confirm">确认新密码</Label>
                 <Input
-                  id="confirm"
+                  id="confirm" autoComplete="new-password"
                   type="password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}

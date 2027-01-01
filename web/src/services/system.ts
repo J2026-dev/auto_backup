@@ -1,11 +1,11 @@
-import { apiGet, apiPut, ApiError } from "./http";
+import { apiFetch, apiGet, apiPost, apiPut, ApiError, endSession, request } from "./http";
 
 export const getSystemVersion = () => apiGet<{ version: string }>("/api/system/version");
 
-export const changePassword = (body: { current_password: string; new_password: string }) => apiPut<{ ok: true }>("/api/system/password", body);
+export const changePassword = (body: { current_password: string; new_password: string }) => apiPut<void>("/api/system/password", body).then(endSession);
 
 export const exportSystemData = async () => {
-  const response = await fetch("/api/system/export", { credentials: "same-origin" });
+  const response = await apiFetch("/api/system/export");
   if (!response.ok) throw new ApiError("export failed", response.status, await response.text());
   return response.blob();
 };
@@ -19,21 +19,7 @@ export interface ImportValidationResult {
 export const importSystemData = async (file: File): Promise<ImportValidationResult> => {
   const formData = new FormData();
   formData.append("file", file);
-  const response = await fetch("/api/system/import", {
-    method: "POST",
-    credentials: "same-origin",
-    body: formData,
-  });
-  if (!response.ok) throw new ApiError("upload failed", response.status, await response.text());
-  const body = await response.json();
-  if (body.ok === false) throw new ApiError(body.error || "upload failed", response.status, body.error);
-  return body.data;
+  return request<ImportValidationResult>("/api/system/import", { method: "POST", body: formData });
 };
 
-export const confirmImport = async (): Promise<void> => {
-  const response = await fetch("/api/system/import/confirm", {
-    method: "POST",
-    credentials: "same-origin",
-  });
-  if (!response.ok) throw new ApiError("confirm failed", response.status, await response.text());
-};
+export const confirmImport = () => apiPost<void>("/api/system/import/confirm");

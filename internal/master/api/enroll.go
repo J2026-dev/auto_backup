@@ -16,21 +16,24 @@ type enrollAgentRequest struct {
 }
 
 func (h *AgentHandler) Enroll(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	var request enrollAgentRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "invalid request"})
 		return
 	}
 
+	enrollDigest := db.TokenDigest(request.EnrollToken)
 	var agent db.Agent
 	var agentToken string
 	err := withGeneratedToken("ak_", func(token string) error {
+		agentDigest := db.TokenDigest(token)
 		return h.DB.DB.Transaction(func(tx *gorm.DB) error {
 			result := tx.Model(&db.Agent{}).
-				Where("enroll_token = ? AND agent_token = ?", request.EnrollToken, "").
+				Where("enroll_token = ? AND agent_token = ?", enrollDigest, "").
 				Select("agent_token", "enroll_token", "system_info").
 				Updates(map[string]any{
-					"agent_token":  token,
+					"agent_token":  agentDigest,
 					"enroll_token": "",
 					"system_info":  request.SystemInfo,
 				})
@@ -42,7 +45,7 @@ func (h *AgentHandler) Enroll(c *gin.Context) {
 			}
 
 			agentToken = token
-			if err := tx.First(&agent, "agent_token = ?", token).Error; err != nil {
+			if err := tx.Select("id").First(&agent, "agent_token = ?", agentDigest).Error; err != nil {
 				return err
 			}
 			// Re-enrollment can mean a replacement machine with no local policy.
@@ -53,7 +56,7 @@ func (h *AgentHandler) Enroll(c *gin.Context) {
 	if err != nil {
 		switch {
 		case errors.Is(err, gorm.ErrRecordNotFound):
-			h.writeEnrollmentTokenRejected(c, request.EnrollToken)
+			h.writeEnrollmentTokenRejected(c, enrollDigest)
 		case isTokenGenerationError(err):
 			c.JSON(http.StatusInternalServerError, gin.H{"ok": false, "error": "token generation failed"})
 		default:
@@ -71,9 +74,9 @@ func (h *AgentHandler) Enroll(c *gin.Context) {
 	})
 }
 
-func (h *AgentHandler) writeEnrollmentTokenRejected(c *gin.Context, enrollToken string) {
+func (h *AgentHandler) writeEnrollmentTokenRejected(c *gin.Context, enrollDigest string) {
 	var agent db.Agent
-	err := h.DB.DB.First(&agent, "enroll_token = ?", enrollToken).Error
+	err := h.DB.DB.Select("agent_token").First(&agent, "enroll_token = ?", enrollDigest).Error
 	if err == nil && agent.AgentToken != "" {
 		c.JSON(http.StatusConflict, gin.H{"ok": false, "error": "agent already enrolled"})
 		return

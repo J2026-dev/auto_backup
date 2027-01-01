@@ -16,16 +16,47 @@ type Database struct {
 	MasterKey []byte
 }
 
+func secureDataDir(dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		return fmt.Errorf("restrict data dir: %w", err)
+	}
+	return nil
+}
+
+// Pre-create the database privately and repair old files, including sidecars
+// left behind after an unclean shutdown, before opening SQLite.
+func secureDatabaseFiles(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.Chmod(path+suffix, 0600); err != nil && !(suffix != "" && os.IsNotExist(err)) {
+			return err
+		}
+	}
+	return nil
+}
+
 func New(dataDir string) (*Database, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
+	if err := secureDataDir(dataDir); err != nil {
+		return nil, err
 	}
 
 	dbPath := filepath.Join(dataDir, "vaultfleet.db")
+	if err := secureDatabaseFiles(dbPath); err != nil {
+		return nil, fmt.Errorf("restrict database files: %w", err)
+	}
 	// The pure-Go SQLite driver takes PRAGMAs through _pragma, not the
 	// _journal_mode option used by other drivers. Allow short write contention
 	// from task updates, heartbeats and exports on every pooled connection.
-	gormDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate"), &gorm.Config{
+	gormDB, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=secure_delete(ON)&_txlock=immediate"), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
@@ -67,6 +98,9 @@ func New(dataDir string) (*Database, error) {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
 
+	if err := migrateAgentTokens(gormDB); err != nil {
+		return nil, fmt.Errorf("migrate agent credentials: %w", err)
+	}
 	masterKey, err := InitMasterKey(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("init master key: %w", err)

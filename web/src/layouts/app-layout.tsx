@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   Bell, Camera, ChevronUp, Database, History, KeyRound, LayoutDashboard,
   LogOut, Menu, Server, Settings, ShieldCheck, UserRound,
@@ -75,13 +75,8 @@ function Navigation({ close }: { close?: () => void }) {
 }
 
 function AccountMenu({ user }: { user: AuthUser }) {
-  const client = useQueryClient();
   const signOut = useMutation({
     mutationFn: logout,
-    onSuccess: () => {
-      client.clear();
-      window.location.replace("/login");
-    },
     onError: () => toast.error("退出登录失败，请重试"),
   });
 

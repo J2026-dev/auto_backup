@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -7,9 +7,12 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { SnapshotTreeBrowser } from "@/components/snapshot-tree-browser";
 import { listAgents } from "@/services/agents";
 import { listPolicies } from "@/services/policies";
-import { listSnapshots, restoreSnapshot } from "@/services/snapshots";
+import { getCommand } from "@/services/commands";
+import { listSnapshots, refreshSnapshots, restoreSnapshot } from "@/services/snapshots";
 import { listStorage } from "@/services/storage";
 import { SnapshotsPage } from "./snapshots-page";
+
+vi.mock("@/services/commands", () => ({ getCommand: vi.fn() }));
 
 vi.mock("@/services/agents", () => ({
   listAgents: vi.fn(),
@@ -51,10 +54,41 @@ beforeAll(() => {
 });
 
 afterEach(() => {
+  cleanup();
   vi.clearAllMocks();
 });
 
 describe("SnapshotsPage", () => {
+  it.each(["succeeded", "failed", "timeout"] as const)("tracks queued commands until %s without treating acceptance as success", async (status) => {
+    const user = userEvent.setup();
+    vi.mocked(listAgents).mockResolvedValue([]);
+    vi.mocked(listPolicies).mockResolvedValue([]);
+    vi.mocked(listStorage).mockResolvedValue([]);
+    vi.mocked(listSnapshots).mockResolvedValue([{
+      id: "abc", time: "2026-05-22T00:00:00Z", paths: null, hostname: "host", username: "root", size: 1536,
+    }]);
+    vi.mocked(refreshSnapshots).mockResolvedValue({ command_id: "cmd", message_id: "msg", queued: true });
+    const command = {
+      id: "cmd", message_id: "msg", agent_id: "agent-1", type: "snapshot_list_req", attempts: 1,
+      created_at: "2026-05-22T00:00:00Z", updated_at: "2026-05-22T00:00:00Z",
+    } as const;
+    vi.mocked(getCommand).mockResolvedValueOnce({ ...command, status: "pending" }).mockResolvedValue({ ...command, status });
+    const client = renderPage();
+    expect(await screen.findByText("host / root")).toBeInTheDocument();
+    expect(screen.getByText(/1.5 KB/)).toBeInTheDocument();
+    const refresh = screen.getByTitle("请求 Agent 刷新快照列表");
+    await user.click(refresh);
+    expect(await screen.findByText(/快照刷新已排队/)).toBeInTheDocument();
+    expect(refresh).toBeDisabled();
+    expect(screen.getByText("Command ID: cmd")).toBeInTheDocument();
+    expect(screen.getByText("Message ID: msg")).toBeInTheDocument();
+    await waitFor(() => expect(getCommand).toHaveBeenCalledWith("cmd"));
+    expect(listSnapshots).toHaveBeenCalledTimes(1);
+    await act(async () => { await client.refetchQueries({ queryKey: ["snapshot-command"] }); });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(listSnapshots).toHaveBeenCalledTimes(status === "succeeded" ? 2 : 1);
+  });
+
   it("passes selected snapshot paths to restore requests", async () => {
     const user = userEvent.setup();
     vi.mocked(listAgents).mockResolvedValue([{
@@ -117,11 +151,12 @@ function renderPage() {
     },
   });
 
-  return render(
+  render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/snapshots?agent_id=agent-1"]}>
         <SnapshotsPage />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return queryClient;
 }

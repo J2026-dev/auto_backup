@@ -97,7 +97,8 @@ func TestHandlePolicyPushSavesPolicyWritesConfigSchedulesBackupAndAcks(t *testin
 	waitForMessageType(t, sent, protocol.TypeTaskResult, time.Second)
 	assert.Equal(t, int32(1), runnerCalls.Load())
 	assert.Equal(t, executor.ExecutorConfig{
-		ConfigDir:  configDir,
+		ConfigDir:  runnerConfig.ConfigDir,
+		CacheDir:   filepath.Join(configDir, ".cache"),
 		RepoPath:   "bucket/agent-1",
 		BackupDirs: []string{"/srv"},
 		Excludes:   []string{"*.tmp"},
@@ -932,7 +933,8 @@ func TestHandleBackupNowLoadsPolicyRunsBackupAndSendsTaskResult(t *testing.T) {
 
 	resultMsg := waitForMessageType(t, sent, protocol.TypeTaskResult, time.Second)
 	assert.Equal(t, executor.ExecutorConfig{
-		ConfigDir:  configDir,
+		ConfigDir:  runnerConfig.ConfigDir,
+		CacheDir:   filepath.Join(configDir, ".cache"),
 		RepoPath:   "repo/agent-1",
 		BackupDirs: []string{"/srv", "/home"},
 		Excludes:   []string{"*.tmp"},
@@ -1085,7 +1087,8 @@ func TestHandleBackupNowUsesLegacyBackupRunnerWhenProgressRunnerUnset(t *testing
 		BackupRunner: func(_ context.Context, cfg executor.ExecutorConfig) executor.TaskResult {
 			calls.Add(1)
 			assert.Equal(t, executor.ExecutorConfig{
-				ConfigDir:  configDir,
+				ConfigDir:  cfg.ConfigDir,
+				CacheDir:   filepath.Join(configDir, ".cache"),
 				RepoPath:   "repo/agent-1",
 				BackupDirs: []string{"/srv"},
 			}, cfg)
@@ -1117,7 +1120,8 @@ func TestBackupNowSendsProgressMessages(t *testing.T) {
 		SendFunc:    sent.send,
 		BackupRunnerWithProgress: func(_ context.Context, cfg executor.ExecutorConfig, progressFn executor.ProgressCallback) executor.TaskResult {
 			assert.Equal(t, executor.ExecutorConfig{
-				ConfigDir:  configDir,
+				ConfigDir:  cfg.ConfigDir,
+				CacheDir:   filepath.Join(configDir, ".cache"),
 				RepoPath:   "repo/agent-1",
 				BackupDirs: []string{"/srv"},
 			}, cfg)
@@ -1747,7 +1751,8 @@ func TestHandleRestoreInvokesRunnerAndSendsSuccessTaskResult(t *testing.T) {
 
 	waitForMessageType(t, sent, protocol.TypeTaskResult, time.Second)
 	assert.Equal(t, executor.ExecutorConfig{
-		ConfigDir:  configDir,
+		ConfigDir:  runnerConfig.ConfigDir,
+		CacheDir:   filepath.Join(configDir, ".cache"),
 		RepoPath:   "repo/agent-1",
 		RcloneArgs: map[string]string{"transfers": "2", "tpslimit": "4"},
 	}, runnerConfig)
@@ -1976,7 +1981,8 @@ func TestHandleSnapshotListInvokesRunnerAndSendsResponseWithSameID(t *testing.T)
 
 	respMsg := waitForMessageType(t, sent, protocol.TypeSnapshotListResp, time.Second)
 	assert.Equal(t, executor.ExecutorConfig{
-		ConfigDir:  configDir,
+		ConfigDir:  runnerConfig.ConfigDir,
+		CacheDir:   filepath.Join(configDir, ".cache"),
 		RepoPath:   "repo/agent-1",
 		RcloneArgs: map[string]string{"transfers": "2", "tpslimit": "4"},
 	}, runnerConfig)
@@ -2136,7 +2142,8 @@ func TestHandleSnapshotBrowseInvokesRunnerAndSendsResponseWithSameID(t *testing.
 
 	respMsg := waitForMessageType(t, sent, protocol.TypeSnapshotBrowseResp, time.Second)
 	assert.Equal(t, executor.ExecutorConfig{
-		ConfigDir:  configDir,
+		ConfigDir:  runnerConfig.ConfigDir,
+		CacheDir:   filepath.Join(configDir, ".cache"),
 		RepoPath:   "repo/agent-1",
 		BackupDirs: []string{"/srv"},
 		Excludes:   []string{"*.tmp"},
@@ -2483,9 +2490,9 @@ func TestHandlerDirBrowseReqSendsResponseWithSameID(t *testing.T) {
 
 	handler.Handle(*req)
 
+	resp := <-sent
 	assert.Equal(t, "/etc", browsedPath)
 	assert.Equal(t, 3, browsedDepth)
-	resp := <-sent
 	assert.Equal(t, protocol.TypeDirBrowseResp, resp.Type)
 	assert.Equal(t, req.ID, resp.ID)
 	payload, err := protocol.ParsePayload[protocol.DirBrowseRespPayload](&resp)
@@ -2512,6 +2519,7 @@ func TestHandlerDirBrowseReqNormalizesInvalidDepth(t *testing.T) {
 
 	handler.Handle(protocol.Message{Type: protocol.TypeDirBrowseReq, ID: "browse-1", Payload: rawPayload})
 
+	waitForTaskManagerState(t, handler.tasks, func() bool { return len(handler.tasks.tasks) == 0 })
 	assert.Equal(t, 2, browsedDepth)
 }
 
@@ -2549,7 +2557,7 @@ func TestRunRestoreAppliesRcloneArgs(t *testing.T) {
 		ConfigDir:  configDir,
 		RepoPath:   "repo/agent-1",
 		RcloneArgs: map[string]string{"transfers": "2", "tpslimit": "4"},
-	}, "snap-1", "/restore", nil)
+	}, "0abc1234", "/restore", nil)
 
 	require.NoError(t, err)
 	assertAgentResticArgsContain(t, argsFile, "--tpslimit 4 --transfers 2")
@@ -2578,7 +2586,7 @@ func TestRunSnapshotBrowseAppliesRcloneArgs(t *testing.T) {
 		ConfigDir:  configDir,
 		RepoPath:   "repo/agent-1",
 		RcloneArgs: map[string]string{"transfers": "2", "tpslimit": "4"},
-	}, "snap-1", "/srv")
+	}, "0abc1234", "/srv")
 
 	require.NoError(t, err)
 	assertAgentResticArgsContain(t, argsFile, "--tpslimit 4 --transfers 2")

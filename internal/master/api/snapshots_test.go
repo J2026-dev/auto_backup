@@ -377,7 +377,7 @@ func TestTaskResultProcessorDoesNotPersistSnapshotsForTerminalCommand(t *testing
 	resultMsg.ID = msg.ID
 
 	processor := NewTaskResultProcessor(database, service)
-	require.NoError(t, processor(agent.ID, *resultMsg))
+	require.ErrorIs(t, processor(agent.ID, *resultMsg), ErrTaskResultIgnored)
 
 	var snapshotCount int64
 	require.NoError(t, database.DB.Model(&db.Snapshot{}).
@@ -687,6 +687,7 @@ func TestRefreshSnapshotsOfflineQueuesCommand(t *testing.T) {
 	assert.Equal(t, true, body["ok"])
 	data, ok := body["data"].(map[string]any)
 	require.True(t, ok)
+	assert.Equal(t, true, data["queued"])
 	commandID, ok := data["command_id"].(string)
 	require.True(t, ok)
 	messageID, ok := data["message_id"].(string)
@@ -719,6 +720,7 @@ func TestRefreshSnapshotsSendAndWaitFailureLeavesCommandQueued(t *testing.T) {
 	assert.Equal(t, true, body["ok"])
 	data, ok := body["data"].(map[string]any)
 	require.True(t, ok)
+	assert.Equal(t, true, data["queued"])
 	commandID, ok := data["command_id"].(string)
 	require.True(t, ok)
 	messageID, ok := data["message_id"].(string)
@@ -884,7 +886,7 @@ func TestTaskResultProcessorDoesNotCompleteWrongCommandType(t *testing.T) {
 	resultMsg.ID = msg.ID
 
 	processor := NewTaskResultProcessor(database, service)
-	require.NoError(t, processor(agent.ID, *resultMsg))
+	require.ErrorIs(t, processor(agent.ID, *resultMsg), ErrTaskResultIgnored)
 
 	var found db.AgentCommand
 	require.NoError(t, database.DB.First(&found, "id = ?", command.ID).Error)
@@ -927,7 +929,7 @@ func TestTaskResultProcessorDoesNotCompleteMismatchedTaskType(t *testing.T) {
 	resultMsg.ID = msg.ID
 
 	processor := NewTaskResultProcessor(database, service)
-	require.NoError(t, processor(agent.ID, *resultMsg))
+	require.ErrorIs(t, processor(agent.ID, *resultMsg), ErrTaskResultIgnored)
 
 	var found db.AgentCommand
 	require.NoError(t, database.DB.First(&found, "id = ?", command.ID).Error)
@@ -1156,4 +1158,79 @@ func createSnapshotRecord(t *testing.T, database *db.Database, agentID string, s
 	}
 	require.NoError(t, database.DB.Create(&snapshot).Error)
 	return snapshot
+}
+
+func TestTaskReportBindingAndScheduledReplay(t *testing.T) {
+	database, err := db.New(t.TempDir())
+	require.NoError(t, err)
+	a := createSnapshotTestAgent(t, database, "online")
+	b := createSnapshotTestAgent(t, database, "online")
+	service := commands.NewService(database, nil)
+	req, err := protocol.NewMessage(protocol.TypeBackupNow, protocol.BackupNowPayload{AgentID: a.ID})
+	require.NoError(t, err)
+	command, err := service.CreateCommand(t.Context(), commands.CreateCommandInput{AgentID: a.ID, Message: *req, Type: req.Type, TaskType: "backup"})
+	require.NoError(t, err)
+	require.NoError(t, service.RecordDispatchSuccess(t.Context(), command.ID))
+	processor := NewTaskResultProcessor(database, service)
+	report := func(agentID, id string, result protocol.TaskResultPayload) error {
+		msg, err := protocol.NewMessage(protocol.TypeTaskResult, result)
+		require.NoError(t, err)
+		msg.ID = id
+		return processor(agentID, *msg)
+	}
+	backup := protocol.TaskResultPayload{AgentID: b.ID, TaskType: "backup", Status: "success", SnapshotID: "aa11", Snapshots: []protocol.SnapshotInfo{{ID: "aa11", Time: time.Now()}}}
+	require.ErrorIs(t, report(a.ID, req.ID, backup), ErrTaskResultIgnored)
+	require.ErrorIs(t, report(b.ID, req.ID, backup), ErrTaskResultIgnored)
+	require.ErrorIs(t, report(b.ID, "", backup), ErrTaskResultIgnored)
+	require.ErrorIs(t, report(a.ID, "unbound", protocol.TaskResultPayload{TaskType: "restore", Status: "success"}), ErrTaskResultIgnored)
+	require.ErrorIs(t, report(a.ID, req.ID, protocol.TaskResultPayload{TaskType: "backup", Status: "running"}), ErrTaskResultIgnored)
+	var count int64
+	require.NoError(t, database.DB.Model(&db.Snapshot{}).Count(&count).Error)
+	require.Zero(t, count)
+	require.True(t, service.IsActiveBackup(a.ID, req.ID))
+	require.NoError(t, report(b.ID, "cron", backup))
+	require.ErrorIs(t, report(b.ID, "cron", backup), ErrTaskResultIgnored)
+	require.NoError(t, report(b.ID, "check", protocol.TaskResultPayload{AgentID: b.ID, TaskType: "maintenance", Status: "failed", ErrorLog: "check failed"}))
+	// A reconnect does not require an in-memory waiter or progress record.
+	backup.AgentID = a.ID
+	require.NoError(t, report(a.ID, req.ID, backup))
+	require.ErrorIs(t, report(a.ID, req.ID, backup), ErrTaskResultIgnored)
+	require.NoError(t, database.DB.Model(&db.TaskHistory{}).Count(&count).Error)
+	require.Equal(t, int64(3), count)
+	require.NoError(t, database.DB.Model(&db.Snapshot{}).Count(&count).Error)
+	require.Equal(t, int64(2), count)
+}
+
+func TestSnapshotListRequiresDispatchedOwnerAndPreservesMetadata(t *testing.T) {
+	setup := setupSnapshotAPI(t)
+	agent := createSnapshotTestAgent(t, setup.database, "online")
+	service := commands.NewService(setup.database, nil)
+	now := time.Now()
+	service.Now = func() time.Time { return now }
+	req, err := protocol.NewMessage(protocol.TypeSnapshotListReq, protocol.SnapshotListReqPayload{AgentID: agent.ID})
+	require.NoError(t, err)
+	cmd, err := service.CreateCommand(t.Context(), commands.CreateCommandInput{AgentID: agent.ID, Message: *req, Type: req.Type})
+	require.NoError(t, err)
+	process := NewSnapshotListResponseProcessor(setup.database, service)
+	info := protocol.SnapshotInfo{ID: "aa11", Time: now, Hostname: "node", Username: "backup"}
+	resp, err := protocol.NewMessage(protocol.TypeSnapshotListResp, protocol.SnapshotListRespPayload{AgentID: agent.ID, Snapshots: []protocol.SnapshotInfo{info}})
+	require.NoError(t, err)
+	resp.ID = req.ID
+	require.NoError(t, process(agent.ID, *resp)) // not dispatched
+	require.NoError(t, service.RecordDispatchSuccess(t.Context(), cmd.ID))
+	require.Error(t, process("other", *resp))
+	_, status, _ := setup.handler.completeSnapshotRefreshResponse(t.Context(), service, agent.ID, "wrong", *resp)
+	require.Equal(t, http.StatusBadGateway, status)
+	var count int64
+	require.NoError(t, setup.database.DB.Model(&db.Snapshot{}).Count(&count).Error)
+	require.Zero(t, count)
+	require.NoError(t, process(agent.ID, *resp))
+	require.NoError(t, upsertSnapshots(setup.database, agent.ID, []protocol.SnapshotInfo{{ID: info.ID, Time: now}}))
+	w := getJSON(t, setup.router, "/api/agents/"+agent.ID+"/snapshots")
+	require.Equal(t, http.StatusOK, w.Code)
+	rows := requireList(t, parseJSON(t, w)["data"])
+	require.Len(t, rows, 1)
+	item := requireMap(t, rows[0])
+	require.Equal(t, "node", item["hostname"])
+	require.Equal(t, "backup", item["username"])
 }

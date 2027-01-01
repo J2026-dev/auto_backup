@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,14 +29,19 @@ import (
 
 func newMasterTestDatabase(t *testing.T) *db.Database {
 	t.Helper()
-	database, err := db.New(t.TempDir())
+	return openMasterTestDatabase(t, t.TempDir())
+}
+
+func openMasterTestDatabase(t *testing.T, dir string) *db.Database {
+	t.Helper()
+	database, err := db.New(dir)
 	require.NoError(t, err)
 	pool, err := database.DB.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		// Closing prevents new checkouts, including late notification queries.
 		assert.NoError(t, pool.Close())
-		require.Eventually(t, func() bool { return pool.Stats().InUse == 0 }, time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return pool.Stats().InUse == 0 }, 10*time.Second, 10*time.Millisecond)
 	})
 	return database
 }
@@ -62,6 +71,43 @@ func newMasterTestServer(t *testing.T, router http.Handler) *httptest.Server {
 	return server
 }
 
+func TestRuntimeLegacyAgentReconnectAfterTokenMigration(t *testing.T) {
+	dir := t.TempDir()
+	old, err := sql.Open("sqlite", filepath.Join(dir, "vaultfleet.db"))
+	require.NoError(t, err)
+	defer old.Close()
+	_, err = old.Exec(`CREATE TABLE agents (id text PRIMARY KEY, name text, enroll_token text, agent_token text, status text, last_seen_at datetime, system_info text, created_at datetime, updated_at datetime)`)
+	require.NoError(t, err)
+	const token = "ak_legacy_runtime_test"
+	_, err = old.Exec(`INSERT INTO agents (id, name, agent_token, status) VALUES ('old-agent', 'legacy node', ?, 'offline')`, token)
+	require.NoError(t, err)
+	require.NoError(t, old.Close())
+
+	database := openMasterTestDatabase(t, dir)
+	var agent db.Agent
+	require.NoError(t, database.DB.First(&agent, "id = ?", "old-agent").Error)
+	require.Equal(t, db.TokenDigest(token), agent.AgentToken)
+	runtime := newMasterTestRuntime(t, database, runtimeOptions{})
+	server := newMasterTestServer(t, runtime.router)
+	baseURL := masterWebSocketURL(server.URL)
+	for _, client := range []struct {
+		name, endpoint string
+		header         http.Header
+	}{
+		{"v0.1.0 query", baseURL + "?token=" + token, nil},
+		{"v0.1.1 header", baseURL, http.Header{"Authorization": {"Bearer " + token}}},
+	} {
+		t.Run(client.name, func(t *testing.T) {
+			conn, _, err := websocket.DefaultDialer.Dial(client.endpoint, client.header)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.Eventually(t, func() bool { return runtime.hub.IsOnline(agent.ID) }, 3*time.Second, 10*time.Millisecond)
+			require.NoError(t, conn.Close())
+			require.Eventually(t, func() bool { return !runtime.hub.IsOnline(agent.ID) }, 3*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
 func TestReleaseTagForAgentUpdates(t *testing.T) {
 	for _, tag := range []string{"v0.1.0", "v1.2.3-rc.1"} {
 		assert.True(t, releaseTag.MatchString(tag), tag)
@@ -73,7 +119,7 @@ func TestReleaseTagForAgentUpdates(t *testing.T) {
 
 func TestBuildRuntimeWiresDurableCommandService(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Runtime Agent", AgentToken: "runtime-token", Status: "online"}
+	agent := db.Agent{Name: "Runtime Agent", AgentToken: db.TokenDigest("runtime-token"), Status: "online"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 	runtime := newMasterTestRuntime(t, database, runtimeOptions{})
 
@@ -92,7 +138,7 @@ func TestBuildRuntimeWiresDurableCommandService(t *testing.T) {
 	require.NoError(t, err)
 	server := newMasterTestServer(t, runtime.router)
 
-	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL, "runtime-token"), nil)
+	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL), http.Header{"Authorization": {"Bearer " + "runtime-token"}})
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -145,7 +191,7 @@ func TestBuildRuntimeWiresDurableCommandService(t *testing.T) {
 
 func TestRuntimeReconnectPolicyPushIsDurableAndNotDuplicated(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Reconnect Agent", AgentToken: "reconnect-token", Status: "offline"}
+	agent := db.Agent{Name: "Reconnect Agent", AgentToken: db.TokenDigest("reconnect-token"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 	storage := db.StorageConfig{
 		Name:         "Reconnect Storage",
@@ -157,7 +203,7 @@ func TestRuntimeReconnectPolicyPushIsDurableAndNotDuplicated(t *testing.T) {
 	runtime := newMasterTestRuntime(t, database, runtimeOptions{})
 	server := newMasterTestServer(t, runtime.router)
 
-	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL, "reconnect-token"), nil)
+	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL), http.Header{"Authorization": {"Bearer " + "reconnect-token"}})
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -186,7 +232,7 @@ func TestRuntimeReconnectPolicyPushIsDurableAndNotDuplicated(t *testing.T) {
 
 func TestRuntimePolicyAckAfterTrackerRestartMarksPolicySynced(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Restart Agent", AgentToken: "restart-token", Status: "offline"}
+	agent := db.Agent{Name: "Restart Agent", AgentToken: db.TokenDigest("restart-token"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 	storage := db.StorageConfig{
 		Name:         "Restart Storage",
@@ -206,7 +252,7 @@ func TestRuntimePolicyAckAfterTrackerRestartMarksPolicySynced(t *testing.T) {
 	restartedRuntime := newMasterTestRuntime(t, database, runtimeOptions{})
 	server := newMasterTestServer(t, restartedRuntime.router)
 
-	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL, "restart-token"), nil)
+	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL), http.Header{"Authorization": {"Bearer " + "restart-token"}})
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -226,13 +272,13 @@ func TestRuntimePolicyAckAfterTrackerRestartMarksPolicySynced(t *testing.T) {
 
 func TestRuntimeTaskResultCompletesDurableBackupCommand(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Task Result Agent", AgentToken: "task-result-token", Status: "offline"}
+	agent := db.Agent{Name: "Task Result Agent", AgentToken: db.TokenDigest("task-result-token"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 	runtime := newMasterTestRuntime(t, database, runtimeOptions{})
 	command := createMasterTestBackupCommand(t, runtime.commandService, agent.ID)
 	server := newMasterTestServer(t, runtime.router)
 
-	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL, agent.AgentToken), nil)
+	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL), http.Header{"Authorization": {"Bearer " + "task-result-token"}})
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -278,13 +324,13 @@ func TestRuntimeTaskResultCompletesDurableBackupCommand(t *testing.T) {
 
 func TestRuntimeSnapshotListResponseCompletesDurableCommandWithoutWaiter(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Snapshot Response Agent", AgentToken: "snapshot-response-token", Status: "offline"}
+	agent := db.Agent{Name: "Snapshot Response Agent", AgentToken: db.TokenDigest("snapshot-response-token"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 	runtime := newMasterTestRuntime(t, database, runtimeOptions{})
 	command := createMasterTestSnapshotListCommand(t, runtime.commandService, agent.ID)
 	server := newMasterTestServer(t, runtime.router)
 
-	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL, agent.AgentToken), nil)
+	conn, _, err := websocket.DefaultDialer.Dial(masterWebSocketURL(server.URL), http.Header{"Authorization": {"Bearer " + "snapshot-response-token"}})
 	require.NoError(t, err)
 	defer conn.Close()
 
@@ -318,24 +364,13 @@ func TestRuntimeSnapshotListResponseCompletesDurableCommandWithoutWaiter(t *test
 
 func TestBuildRuntimeSharesBackupProgressCacheWithTaskList(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Progress Agent", AgentToken: "progress-token", Status: "online"}
+	agent := db.Agent{Name: "Progress Agent", AgentToken: db.TokenDigest("progress-token"), Status: "online"}
 	require.NoError(t, database.DB.Create(&agent).Error)
-	now := time.Date(2026, 5, 25, 9, 0, 0, 0, time.UTC)
-	startedAt := now.Add(-time.Minute)
-	history := db.TaskHistory{
-		AgentID:   agent.ID,
-		Type:      "backup",
-		Status:    commands.TaskStatusRunning,
-		MessageID: "backup-progress-msg",
-		CommandID: "cmd-progress",
-		StartedAt: &startedAt,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	require.NoError(t, database.DB.Create(&history).Error)
 	runtime := newMasterTestRuntime(t, database, runtimeOptions{})
-	require.NotNil(t, runtime.wsHandler.ProgressCache)
-	runtime.wsHandler.ProgressCache.Set(agent.ID, history.MessageID, &protocol.BackupProgressPayload{
+	command := createMasterTestBackupCommand(t, runtime.commandService, agent.ID)
+	cache := runtime.wsHandler.ProgressCache
+	require.NotNil(t, cache)
+	payload := &protocol.BackupProgressPayload{
 		AgentID:     agent.ID,
 		Phase:       "backup",
 		PercentDone: 52.5,
@@ -345,9 +380,16 @@ func TestBuildRuntimeSharesBackupProgressCacheWithTaskList(t *testing.T) {
 		TotalBytes:  4096,
 		BytesPerSec: 1024,
 		CurrentFile: "/srv/current.db",
-	})
+	}
+	cache.Set(agent.ID, command.MessageID, payload)
+	require.Nil(t, cache.Get(agent.ID, command.MessageID), "queued command is not active")
+	require.NoError(t, runtime.commandService.RecordDispatchSuccess(t.Context(), command.ID))
+	cache.Set(agent.ID, "unrelated-message", payload)
+	require.Nil(t, cache.Get(agent.ID, "unrelated-message"))
+	cache.Set(agent.ID, command.MessageID, payload)
+	require.NotNil(t, cache.Get(agent.ID, command.MessageID))
 
-	cookie := initMasterRuntimeSession(t, runtime.router)
+	cookie := initMasterRuntimeSession(t, runtime.router, database)
 	req := httptest.NewRequest(http.MethodGet, "/api/tasks?agent_id="+agent.ID+"&limit=1", nil)
 	req.AddCookie(cookie)
 	w := httptest.NewRecorder()
@@ -367,7 +409,7 @@ func TestBuildRuntimeSharesBackupProgressCacheWithTaskList(t *testing.T) {
 
 func TestRuntimeStartsCommandTimeoutScanner(t *testing.T) {
 	database := newMasterTestDatabase(t)
-	agent := db.Agent{Name: "Timeout Agent", AgentToken: "timeout-token", Status: "offline"}
+	agent := db.Agent{Name: "Timeout Agent", AgentToken: db.TokenDigest("timeout-token"), Status: "offline"}
 	require.NoError(t, database.DB.Create(&agent).Error)
 	runtime := newMasterTestRuntime(t, database, runtimeOptions{
 		commandTimeoutScanInterval: 5 * time.Millisecond,
@@ -393,14 +435,14 @@ func TestRuntimeStartsCommandTimeoutScanner(t *testing.T) {
 	assert.NotNil(t, history.FinishedAt)
 }
 
-func masterWebSocketURL(serverURL string, token string) string {
+func masterWebSocketURL(serverURL string) string {
 	u, err := url.Parse(serverURL)
 	if err != nil {
 		panic(err)
 	}
 	u.Scheme = "ws"
 	u.Path = "/ws/agent"
-	u.RawQuery = url.Values{"token": []string{token}}.Encode()
+	u.RawQuery = ""
 	return u.String()
 }
 
@@ -484,12 +526,15 @@ func masterPolicyAckMessage(t *testing.T, messageID string, agentID string) *pro
 	return msg
 }
 
-func initMasterRuntimeSession(t *testing.T, router http.Handler) *http.Cookie {
+func initMasterRuntimeSession(t *testing.T, router http.Handler, database *db.Database) *http.Cookie {
 	t.Helper()
 
+	token, err := os.ReadFile(filepath.Join(database.DataDir, "bootstrap.token"))
+	require.NoError(t, err)
 	w := postMasterRuntimeJSON(t, router, "/api/auth/init", map[string]string{
-		"username": "admin",
-		"password": "secret123",
+		"bootstrap_token": strings.TrimSpace(string(token)),
+		"username":        "admin",
+		"password":        "integration-secret",
 	})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	for _, cookie := range w.Result().Cookies() {

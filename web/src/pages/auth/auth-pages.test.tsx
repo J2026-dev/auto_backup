@@ -47,25 +47,31 @@ describe("管理员入口", () => {
     await waitFor(() => expect(complete).toHaveBeenCalledOnce());
   });
 
-  it("初始化时校验长度与确认密码，只提交账户和密码", async () => {
+  it("初始化要求令牌，按 UTF-8 字节校验新密码，且不提交确认密码", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ username: "admin" }));
     vi.stubGlobal("fetch", fetchMock);
     const complete = vi.fn();
     const user = renderAuth(<SetupPage onComplete={complete} />);
     const submit = screen.getByRole("button", { name: "完成设置" });
-    await user.type(screen.getByLabelText("密码"), "12345");
-    await user.type(screen.getByLabelText("确认密码"), "12345");
+    const token = screen.getByLabelText("初始化令牌");
+    expect(token).toBeRequired();
+    expect(screen.getByText("docker exec auto_backup cat /data/bootstrap.token")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("密码"), "测试密");
+    await user.type(screen.getByLabelText("确认密码"), "测试密");
     await user.click(submit);
-    expect(screen.getByRole("alert")).toHaveTextContent("至少需要 6 个字符");
-    await user.type(screen.getByLabelText("密码"), "6");
+    expect(fetchMock).not.toHaveBeenCalled();
+    await user.type(token, "bootstrap-key");
+    await user.click(submit);
+    expect(screen.getByRole("alert")).toHaveTextContent("12 到 72 字节");
+    await user.type(screen.getByLabelText("密码"), "码");
     await user.click(submit);
     expect(screen.getByRole("alert")).toHaveTextContent("两次输入的密码不一致");
     expect(fetchMock).not.toHaveBeenCalled();
-    await user.type(screen.getByLabelText("确认密码"), "6");
+    await user.type(screen.getByLabelText("确认密码"), "码");
     await user.click(submit);
     await waitFor(() => expect(complete).toHaveBeenCalledOnce());
     expect(fetchMock.mock.calls[0][0]).toBe("/api/auth/init");
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ username: "admin", password: "123456" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ username: "admin", password: "测试密码", bootstrap_token: "bootstrap-key" });
   });
 
   it("检查失败不误入初始化，重试后已登录用户从登录路由返回概览", async () => {

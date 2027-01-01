@@ -161,10 +161,12 @@ type SnapshotListRespPayload struct {
 
 // SnapshotInfo describes one restic snapshot.
 type SnapshotInfo struct {
-	ID    string    `json:"id"`
-	Time  time.Time `json:"time"`
-	Paths []string  `json:"paths"`
-	Size  int64     `json:"size"`
+	Hostname string    `json:"hostname,omitempty"`
+	Username string    `json:"username,omitempty"`
+	ID       string    `json:"id"`
+	Time     time.Time `json:"time"`
+	Paths    []string  `json:"paths"`
+	Size     int64     `json:"size"`
 }
 
 // DirBrowseReqPayload requests a bounded directory listing from an agent.

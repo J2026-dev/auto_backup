@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,6 +16,11 @@ import (
 )
 
 const (
+	writeTimeout              = 10 * time.Second
+	pingInterval              = 30 * time.Second
+	readTimeout               = 90 * time.Second
+	maxInboundBytes           = 1 << 20
+	maxQueuedMessages         = 16
 	InitialBackoff            = time.Second
 	MaxBackoff                = 5 * time.Minute
 	BackoffFactor             = 2.0
@@ -89,20 +95,22 @@ func (c *Client) Run(ctx context.Context) {
 }
 
 func (c *Client) connect(ctx context.Context) error {
-	wsURL, err := agentWebSocketURL(c.serverURL, c.token)
+	wsURL, err := agentWebSocketURL(c.serverURL)
 	if err != nil {
 		return err
 	}
 
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if c.token == "" || strings.ContainsAny(c.token, "\r\n") {
+		return errors.New("invalid agent token")
+	}
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+c.token)
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, header)
 	if err != nil {
 		return err
 	}
 
 	c.setConn(conn)
-	if c.onConnect != nil {
-		c.onConnect()
-	}
 	return nil
 }
 
@@ -112,21 +120,57 @@ func (c *Client) readLoop(ctx context.Context) {
 		return
 	}
 
-	closeOnCancelDone := make(chan struct{})
+	// Keep exactly one ordered dispatcher per connection. Even a slow policy
+	// write or pending-result replay cannot prevent pong/control processing.
+	inbox := make(chan protocol.Message, maxQueuedMessages)
+	done := make(chan struct{})
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-closeOnCancelDone:
+		defer close(done)
+		if c.onConnect != nil && ctx.Err() == nil {
+			c.onConnect()
+		}
+		for msg := range inbox {
+			if ctx.Err() != nil {
+				return
+			}
+			if c.handler != nil {
+				c.handler(msg)
+			}
 		}
 	}()
-	defer close(closeOnCancelDone)
-	defer func() {
-		_ = conn.Close()
-		c.clearConn(conn)
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-stop:
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
 	}()
-
-	for {
+	defer func() {
+		close(stop)
+		c.clearConn(conn)
+		_ = conn.Close()
+		close(inbox)
+		<-done // no old dispatcher may run against the next connection
+	}()
+	conn.SetReadLimit(maxInboundBytes)
+	refresh := func() error { return conn.SetReadDeadline(time.Now().Add(readTimeout)) }
+	conn.SetPongHandler(func(string) error { return refresh() })
+	for ctx.Err() == nil {
+		if err := refresh(); err != nil {
+			return
+		}
 		var msg protocol.Message
 		if err := conn.ReadJSON(&msg); err != nil {
 			if ctx.Err() == nil {
@@ -134,8 +178,13 @@ func (c *Client) readLoop(ctx context.Context) {
 			}
 			return
 		}
-		if c.handler != nil {
-			c.handler(msg)
+		select {
+		case inbox <- msg:
+		case <-ctx.Done():
+			return
+		default:
+			log.Printf("agent websocket dispatch queue full; reconnecting")
+			return
 		}
 	}
 }
@@ -148,7 +197,16 @@ func (c *Client) Send(msg protocol.Message) error {
 	if conn == nil {
 		return ErrNotConnected
 	}
-	return conn.WriteJSON(msg)
+	err := conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err == nil {
+		err = conn.WriteJSON(msg)
+	}
+	if err != nil {
+		// A timed-out gorilla writer is unusable. Wake ReadJSON so Run redials.
+		c.clearConn(conn)
+		_ = conn.Close()
+	}
+	return err
 }
 
 func (c *Client) Close() {
@@ -178,7 +236,7 @@ func BackoffForAttempt(attempt int) time.Duration {
 	return backoff
 }
 
-func agentWebSocketURL(serverURL, token string) (string, error) {
+func agentWebSocketURL(serverURL string) (string, error) {
 	u, err := url.Parse(serverURL)
 	if err != nil {
 		return "", err
@@ -198,7 +256,13 @@ func agentWebSocketURL(serverURL, token string) (string, error) {
 
 	basePath := strings.TrimRight(u.Path, "/")
 	u.Path = basePath + "/ws/agent"
-	u.RawQuery = url.Values{"token": []string{token}}.Encode()
+	if u.User != nil {
+		return "", errors.New("server URL must not contain credentials")
+	}
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String(), nil
 }
 
@@ -233,7 +297,7 @@ func (c *Client) currentConn() *websocket.Conn {
 
 func (c *Client) clearConn(conn *websocket.Conn) {
 	c.mu.Lock()
-	if conn == nil || c.conn == conn {
+	if c.conn == conn {
 		c.conn = nil
 	}
 	c.mu.Unlock()

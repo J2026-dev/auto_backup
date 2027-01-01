@@ -15,8 +15,8 @@ import (
 const masterKeySize = 32
 
 func InitMasterKey(dataDir string) ([]byte, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
-		return nil, fmt.Errorf("create data dir: %w", err)
+	if err := secureDataDir(dataDir); err != nil {
+		return nil, err
 	}
 
 	keyPath := filepath.Join(dataDir, "master.key")

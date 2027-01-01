@@ -26,6 +26,9 @@ func CheckAndRestore(dataDir string) (bool, error) {
 		return false, fmt.Errorf("backup zip %s is not a regular file", backupPath)
 	}
 
+	if info.Size() > MaxImportSize {
+		return false, fmt.Errorf("backup.zip exceeds %d bytes", MaxImportSize)
+	}
 	rollbackDir := restoreStagingParent(dataDir)
 	if err := os.Mkdir(rollbackDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return false, fmt.Errorf("create rollback dir: %w", err)
@@ -163,7 +166,7 @@ func extractFile(file *zip.File, targetPath string) error {
 		return fmt.Errorf("create restored file %s: %w", targetPath, err)
 	}
 
-	_, err = io.Copy(out, rc)
+	_, err = io.Copy(out, io.LimitReader(rc, int64(file.UncompressedSize64)+1))
 	if err = errors.Join(err, out.Close()); err != nil {
 		return fmt.Errorf("write restored file %s: %w", targetPath, err)
 	}

@@ -68,7 +68,7 @@ func TestCreateNotificationConfig(t *testing.T) {
 	assert.Equal(t, redactedSecretValue, config["url"])
 	headers := requireMap(t, config["headers"])
 	assert.Equal(t, redactedSecretValue, headers["Authorization"])
-	assert.Equal(t, "trace-id", headers["X-Trace"])
+	assert.Equal(t, redactedSecretValue, headers["X-Trace"])
 
 	var stored db.NotificationConfig
 	require.NoError(t, setup.database.DB.First(&stored, "id = ?", body["id"]).Error)
@@ -364,7 +364,7 @@ func TestUpdateNotificationConfigCanUpdateOnlyEvents(t *testing.T) {
 	assert.Equal(t, redactedSecretValue, config["url"])
 	headers := requireMap(t, config["headers"])
 	assert.Equal(t, redactedSecretValue, headers["Authorization"])
-	assert.Equal(t, "trace-id", headers["X-Trace"])
+	assert.Equal(t, redactedSecretValue, headers["X-Trace"])
 
 	var stored db.NotificationConfig
 	require.NoError(t, setup.database.DB.First(&stored, "id = ?", id).Error)
@@ -373,7 +373,7 @@ func TestUpdateNotificationConfigCanUpdateOnlyEvents(t *testing.T) {
 	assert.JSONEq(t, `{"url":"https://hooks.example.test","headers":{"Authorization":"Bearer old-secret","X-Trace":"trace-id"}}`, plaintext)
 }
 
-func TestUpdateNotificationConfigPreservesRedactedSecrets(t *testing.T) {
+func TestUpdateNotificationConfigRejectsMaskedTokenForNewChat(t *testing.T) {
 	setup := setupNotificationAPI(t)
 	created := createNotificationConfigViaAPI(t, setup.router, "telegram", map[string]any{
 		"bot_token": "old-token",
@@ -388,17 +388,14 @@ func TestUpdateNotificationConfigPreservesRedactedSecrets(t *testing.T) {
 		},
 	})
 
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	body := parseJSON(t, w)
-	config := requireMap(t, body["config"])
-	assert.Equal(t, redactedSecretValue, config["bot_token"])
-	assert.Equal(t, "chat-2", config["chat_id"])
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), "old-token")
 
 	var stored db.NotificationConfig
 	require.NoError(t, setup.database.DB.First(&stored, "id = ?", id).Error)
 	plaintext, err := db.Decrypt(stored.Config, setup.database.MasterKey)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"bot_token":"old-token","chat_id":"chat-2"}`, plaintext)
+	assert.JSONEq(t, `{"bot_token":"old-token","chat_id":"chat-1"}`, plaintext)
 }
 
 func TestUpdateWebhookNotificationConfigPreservesRedactedURLAndSecrets(t *testing.T) {
@@ -429,7 +426,7 @@ func TestUpdateWebhookNotificationConfigPreservesRedactedURLAndSecrets(t *testin
 	assert.Equal(t, redactedSecretValue, config["url"])
 	headers := requireMap(t, config["headers"])
 	assert.Equal(t, redactedSecretValue, headers["Authorization"])
-	assert.Equal(t, "new-trace", headers["X-Trace"])
+	assert.Equal(t, redactedSecretValue, headers["X-Trace"])
 	assertJSONList(t, body["events"], []string{"agent_offline"})
 
 	var stored db.NotificationConfig
@@ -439,48 +436,23 @@ func TestUpdateWebhookNotificationConfigPreservesRedactedURLAndSecrets(t *testin
 	assert.JSONEq(t, `{"url":"https://hooks.example.test/secret-path?token=abc123","headers":{"Authorization":"Bearer old-secret","X-Trace":"new-trace"}}`, plaintext)
 }
 
-func TestUpdateEmailNotificationConfigPreservesRedactedSMTPPassword(t *testing.T) {
+func TestUpdateEmailNotificationConfigRejectsMaskedPasswordForNewServer(t *testing.T) {
 	setup := setupNotificationAPI(t)
-	created := createNotificationConfigViaAPI(t, setup.router, "email", map[string]any{
-		"smtp_host":        "smtp.example.test",
-		"smtp_port":        587,
-		"smtp_security":    "starttls",
-		"smtp_username":    "ops@example.test",
-		"smtp_password":    "old-secret",
-		"from":             "ops@example.test",
-		"to":               []string{"admin@example.test"},
-		"subject_template": "{{.Title}}",
-		"body_template":    "{{.Body}}",
-		"body_format":      "text",
-	}, []string{"backup_failed"})
-	id := created["id"].(string)
-
-	w := putJSON(t, setup.router, "/api/notifications/"+id, map[string]any{
-		"config": map[string]any{
-			"smtp_host":        "smtp2.example.test",
-			"smtp_port":        465,
-			"smtp_security":    "tls",
-			"smtp_username":    "ops@example.test",
-			"smtp_password":    redactedSecretValue,
-			"from":             "ops@example.test",
-			"to":               []string{"admin@example.test", "backup@example.test"},
-			"subject_template": "{{.Title}}",
-			"body_template":    "{{.Body}}",
-			"body_format":      "text",
-		},
-	})
-
+	created := createNotificationConfigViaAPI(t, setup.router, "email", validEmailNotificationConfig("smtp.example.test", "old-secret"), []string{"backup_failed"})
+	path := "/api/notifications/" + created["id"].(string)
+	draft := validEmailNotificationConfig("smtp2.example.test", redactedSecretValue)
+	draft["smtp_port"], draft["smtp_security"] = 465, "tls"
+	w := putJSON(t, setup.router, path, map[string]any{"config": draft})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	draft["smtp_password"] = "new-secret"
+	w = putJSON(t, setup.router, path, map[string]any{"config": draft})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	body := parseJSON(t, w)
-	config := requireMap(t, body["config"])
-	assert.Equal(t, redactedSecretValue, config["smtp_password"])
-	assert.Equal(t, "smtp2.example.test", config["smtp_host"])
-
+	assert.NotContains(t, w.Body.String(), "new-secret")
 	var stored db.NotificationConfig
-	require.NoError(t, setup.database.DB.First(&stored, "id = ?", id).Error)
+	require.NoError(t, setup.database.DB.First(&stored, "id = ?", created["id"]).Error)
 	plaintext, err := db.Decrypt(stored.Config, setup.database.MasterKey)
 	require.NoError(t, err)
-	assert.Contains(t, plaintext, `"smtp_password":"old-secret"`)
+	assert.Contains(t, plaintext, `"smtp_password":"new-secret"`)
 	assert.Contains(t, plaintext, `"smtp_host":"smtp2.example.test"`)
 }
 
@@ -575,43 +547,33 @@ func TestTestUnsavedNotificationConfigSendsSampleAndDoesNotPersist(t *testing.T)
 	assert.Equal(t, int64(0), count)
 }
 
-func TestTestDraftNotificationConfigPreservesRedactedEmailPasswordAndDoesNotPersist(t *testing.T) {
+func TestTestDraftNotificationConfigPreservesRedactedEmailPasswordOnlyForSameTarget(t *testing.T) {
 	setup := setupNotificationAPI(t)
 	created := createNotificationConfigViaAPI(t, setup.router, "email", validEmailNotificationConfig("smtp.example.test", "old-secret"), []string{"backup_failed"})
 	id := created["id"].(string)
 	recorder := &apiRecordingNotifier{}
 	setup.handler.notifierFactory = func(notificationType string, raw json.RawMessage) (notify.Notifier, error) {
 		assert.Equal(t, "email", notificationType)
-		assert.JSONEq(t, `{"smtp_host":"smtp2.example.test","smtp_port":465,"smtp_security":"tls","smtp_username":"ops@example.test","smtp_password":"old-secret","from":"ops@example.test","to":["admin@example.test"],"subject_template":"{{.Title}}","body_template":"{{.Body}}","body_format":"text"}`, string(raw))
+		assert.Contains(t, string(raw), `"smtp_password":"old-secret"`)
+		assert.Contains(t, string(raw), `"body_template":"new template"`)
 		return recorder, nil
 	}
-
-	w := postAnyJSON(t, setup.router, "/api/notifications/"+id+"/test-config", map[string]any{
-		"type": "email",
-		"config": map[string]any{
-			"smtp_host":        "smtp2.example.test",
-			"smtp_port":        465,
-			"smtp_security":    "tls",
-			"smtp_username":    "ops@example.test",
-			"smtp_password":    redactedSecretValue,
-			"from":             "ops@example.test",
-			"to":               []string{"admin@example.test"},
-			"subject_template": "{{.Title}}",
-			"body_template":    "{{.Body}}",
-			"body_format":      "text",
-		},
-	})
-
+	path := "/api/notifications/" + id + "/test-config"
+	draft := validEmailNotificationConfig("smtp2.example.test", redactedSecretValue)
+	draft["body_template"] = "new template"
+	w := postAnyJSON(t, setup.router, path, map[string]any{"config": draft})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Empty(t, recorder.sent)
+	draft["smtp_host"] = "smtp.example.test"
+	w = postAnyJSON(t, setup.router, path, map[string]any{"config": draft})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Len(t, recorder.sent, 1)
-
 	var stored db.NotificationConfig
 	require.NoError(t, setup.database.DB.First(&stored, "id = ?", id).Error)
 	plaintext, err := db.Decrypt(stored.Config, setup.database.MasterKey)
 	require.NoError(t, err)
-	assert.Contains(t, plaintext, `"smtp_host":"smtp.example.test"`)
 	assert.Contains(t, plaintext, `"smtp_password":"old-secret"`)
-	assert.NotContains(t, plaintext, "smtp2.example.test")
+	assert.NotContains(t, plaintext, "new template")
 }
 
 func TestTestUnsavedNotificationConfigValidatesConfig(t *testing.T) {
@@ -705,5 +667,81 @@ func validEmailNotificationConfig(host string, password string) map[string]any {
 		"subject_template": "{{.Title}}",
 		"body_template":    "{{.Body}}",
 		"body_format":      "text",
+	}
+}
+
+func TestNotificationCredentialScopeForUpdateAndDraft(t *testing.T) {
+	for _, tc := range []struct {
+		kind              string
+		original, changes map[string]any
+	}{
+		{"email", validEmailNotificationConfig("mail.lan", "old-secret"), map[string]any{
+			"smtp_host": "other.lan", "smtp_port": 465, "smtp_username": "different", "smtp_security": "none", "SMTP_HOST": "other.lan",
+			"from": "new@example.test", "to": []string{"another@example.test"}, "bcc": []string{"extra@example.test"},
+		}},
+		{"telegram", map[string]any{"bot_token": "old-secret", "chat_id": "ops", "base_url": "https://bot.lan:8443/api"}, map[string]any{
+			"chat_id": "other", "base_url": "https://bot.lan:8443/other", "BASE_URL": "https://other.lan",
+		}},
+		{"webhook", map[string]any{"url": "https://hooks.lan/path?sig=private", "headers": map[string]any{"X-Custom": "old-secret", "Cookie": "session-value"}}, map[string]any{
+			"url": "https://hooks.lan/other", "URL": "https://other.lan", "headers": map[string]any{"X-Unknown": redactedSecretValue},
+		}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			setup := setupNotificationAPI(t)
+			created := createNotificationConfigViaAPI(t, setup.router, tc.kind, tc.original, []string{"backup_failed"})
+			id := created["id"].(string)
+			path := "/api/notifications/" + id
+			masked := requireMap(t, created["config"])
+			if tc.kind == "webhook" {
+				headers := requireMap(t, masked["headers"])
+				assert.Equal(t, redactedSecretValue, headers["X-Custom"])
+				assert.Equal(t, redactedSecretValue, headers["Cookie"])
+			}
+			var before db.NotificationConfig
+			require.NoError(t, setup.database.DB.First(&before, "id = ?", id).Error)
+			recorder := &apiRecordingNotifier{}
+			setup.handler.notifierFactory = func(_ string, raw json.RawMessage) (notify.Notifier, error) {
+				assert.Contains(t, string(raw), "old-secret")
+				assert.NotContains(t, string(raw), redactedSecretValue)
+				return recorder, nil
+			}
+			for key, value := range tc.changes {
+				draft := cloneJSONMap(masked)
+				draft[key] = value
+				body := map[string]any{"config": draft}
+				w := postAnyJSON(t, setup.router, path+"/test-config", body)
+				require.Equal(t, http.StatusBadRequest, w.Code, key)
+				assert.NotContains(t, w.Body.String(), "old-secret")
+				w = putJSON(t, setup.router, path, body)
+				require.Equal(t, http.StatusBadRequest, w.Code, key)
+			}
+			require.Empty(t, recorder.sent)
+			var after db.NotificationConfig
+			require.NoError(t, setup.database.DB.First(&after, "id = ?", id).Error)
+			require.Equal(t, before.Config, after.Config)
+			body := map[string]any{"config": masked}
+			require.Equal(t, http.StatusOK, putJSON(t, setup.router, path, body).Code)
+			require.Equal(t, http.StatusOK, postAnyJSON(t, setup.router, path+"/test-config", body).Code)
+			require.Len(t, recorder.sent, 1)
+		})
+	}
+}
+
+func TestNotificationRejectsUnboundMasksAndLocalTargets(t *testing.T) {
+	setup := setupNotificationAPI(t)
+	setup.handler.notifierFactory = func(string, json.RawMessage) (notify.Notifier, error) {
+		t.Fatal("invalid draft reached notifier")
+		return nil, nil
+	}
+	for _, body := range []map[string]any{
+		{"type": "webhook", "config": map[string]any{"url": "http://localhost:8080"}},
+		{"type": "webhook", "config": map[string]any{"url": "https://hooks.lan", "headers": map[string]any{"X-Custom": redactedSecretValue}}},
+		{"type": "telegram", "config": map[string]any{"bot_token": redactedSecretValue, "chat_id": "ops"}},
+		{"type": "email", "config": validEmailNotificationConfig("mail.lan", redactedSecretValue)},
+	} {
+		body["events"] = []string{"backup_failed"}
+		for _, path := range []string{"/api/notifications", "/api/notifications/test"} {
+			require.Equal(t, http.StatusBadRequest, postAnyJSON(t, setup.router, path, body).Code)
+		}
 	}
 }

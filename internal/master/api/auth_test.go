@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -117,12 +119,21 @@ func assertSessionCookieAttributes(t *testing.T, w *httptest.ResponseRecorder, c
 	assert.NotContains(t, setCookie, "Secure")
 }
 
+func bootstrapTokenForTest(t *testing.T, database *db.Database) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(database.DataDir, "bootstrap.token"))
+	require.NoError(t, err)
+	return strings.TrimSpace(string(b))
+}
+
 func TestSessionCookie_SecureWhenForwardedProtoHTTPS(t *testing.T) {
-	setup := setupTestAuth(t)
+	t.Setenv("AUTO_BACKUP_TRUSTED_PROXIES", "192.0.2.1")
+	setup := setupRouterAssembly(t)
 
 	reqBody, err := json.Marshal(map[string]string{
-		"username": "admin",
-		"password": "secret123",
+		"bootstrap_token": bootstrapTokenForTest(t, setup.database),
+		"username":        "admin",
+		"password":        "integration-secret",
 	})
 	require.NoError(t, err)
 
@@ -145,12 +156,13 @@ func TestSessionCookie_SecureWhenForwardedProtoHTTPS(t *testing.T) {
 	assert.Contains(t, setCookie, "Secure")
 }
 
-func initAdmin(t *testing.T, router http.Handler) *httptest.ResponseRecorder {
+func initAdmin(t *testing.T, setup testAuthSetup) *httptest.ResponseRecorder {
 	t.Helper()
 
-	return postJSON(t, router, "/api/auth/init", map[string]string{
-		"username": "admin",
-		"password": "secret123",
+	return postJSON(t, setup.router, "/api/auth/init", map[string]string{
+		"bootstrap_token": bootstrapTokenForTest(t, setup.database),
+		"username":        "admin",
+		"password":        "integration-secret",
 	})
 }
 
@@ -171,7 +183,7 @@ func TestCheckInit_NoUsers(t *testing.T) {
 func TestCheckInit_WithUsers(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/check", nil)
@@ -188,7 +200,7 @@ func TestCheckInit_WithUsers(t *testing.T) {
 func TestCheckInitReportsAuthenticatedSessionWhenCookieValid(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	initResponse := initAdmin(t, setup.router)
+	initResponse := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, initResponse.Code)
 	cookie := getSessionCookie(t, initResponse)
 
@@ -208,7 +220,7 @@ func TestCheckInitReportsAuthenticatedSessionWhenCookieValid(t *testing.T) {
 func TestInitSetup(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 
 	require.Equal(t, http.StatusOK, w.Code)
 	cookie := getSessionCookie(t, w)
@@ -222,18 +234,18 @@ func TestInitSetup(t *testing.T) {
 	var user db.User
 	require.NoError(t, setup.database.DB.First(&user, "username = ?", "admin").Error)
 	assert.NotEmpty(t, user.PasswordHash)
-	assert.NotEqual(t, "secret123", user.PasswordHash)
+	assert.NotEqual(t, "integration-secret", user.PasswordHash)
 }
 
 func TestInitSetup_BlockedAfterFirstUser(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	w = postJSON(t, setup.router, "/api/auth/init", map[string]string{
 		"username": "other",
-		"password": "secret123",
+		"password": "integration-secret",
 	})
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
@@ -245,6 +257,7 @@ func TestInitSetup_BlockedAfterFirstUser(t *testing.T) {
 func TestInitSetup_ConcurrentFirstAdminAtomic(t *testing.T) {
 	setup := setupTestAuth(t)
 
+	ticket := bootstrapTokenForTest(t, setup.database)
 	usernames := []string{"admin-one", "admin-two"}
 	start := make(chan struct{})
 	responses := make(chan *httptest.ResponseRecorder, len(usernames))
@@ -257,8 +270,9 @@ func TestInitSetup_ConcurrentFirstAdminAtomic(t *testing.T) {
 			defer wg.Done()
 			<-start
 			w, err := postJSONNoT(setup.router, "/api/auth/init", map[string]string{
-				"username": username,
-				"password": "secret123",
+				"username":        username,
+				"bootstrap_token": ticket,
+				"password":        "integration-secret",
 			})
 			if err != nil {
 				errs <- err
@@ -314,12 +328,12 @@ func TestInitSetup_PasswordTooShort(t *testing.T) {
 func TestLogin(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	w = postJSON(t, setup.router, "/api/auth/login", map[string]string{
 		"username": "admin",
-		"password": "secret123",
+		"password": "integration-secret",
 	})
 
 	require.Equal(t, http.StatusOK, w.Code)
@@ -335,7 +349,7 @@ func TestLogin(t *testing.T) {
 func TestLogin_InvalidPassword(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	w = postJSON(t, setup.router, "/api/auth/login", map[string]string{
@@ -354,7 +368,7 @@ func TestLogin_NonexistentUser(t *testing.T) {
 
 	w := postJSON(t, setup.router, "/api/auth/login", map[string]string{
 		"username": "missing",
-		"password": "secret123",
+		"password": "integration-secret",
 	})
 
 	require.Equal(t, http.StatusUnauthorized, w.Code)
@@ -366,7 +380,7 @@ func TestLogin_NonexistentUser(t *testing.T) {
 func TestRequireAuth_ValidSession(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 	cookie := getSessionCookie(t, w)
 
@@ -384,7 +398,7 @@ func TestRequireAuth_ValidSession(t *testing.T) {
 func TestRequireAuth_NoSession(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/protected", nil)
@@ -400,7 +414,7 @@ func TestRequireAuth_NoSession(t *testing.T) {
 func TestRequireAuth_InvalidSession(t *testing.T) {
 	setup := setupTestAuth(t)
 
-	w := initAdmin(t, setup.router)
+	w := initAdmin(t, setup)
 	require.Equal(t, http.StatusOK, w.Code)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/protected", nil)

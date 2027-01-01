@@ -218,7 +218,7 @@ func TestChangePassword_WrongCurrent(t *testing.T) {
 		"new_password":     "newsecret123",
 	})
 
-	require.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
 
 	var user db.User
 	require.NoError(t, setup.database.DB.First(&user, "username = ?", "admin").Error)

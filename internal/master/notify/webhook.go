@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
+
+	"github.com/J2026-dev/auto_backup/internal/master/storagecheck/target"
+	"golang.org/x/net/http/httpguts"
 )
 
 type WebhookConfig struct {
@@ -30,7 +32,7 @@ func NewWebhookNotifier(config WebhookConfig) *WebhookNotifier {
 	return &WebhookNotifier{
 		url:     config.URL,
 		headers: headers,
-		client:  &http.Client{Timeout: defaultHTTPTimeout},
+		client:  notificationClient(),
 	}
 }
 
@@ -40,14 +42,17 @@ func (n *WebhookNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 		return fmt.Errorf("marshal webhook message: %w", err)
 	}
 
-	resp, err := n.sendToURL(ctx, n.url, data)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(data))
 	if err != nil {
-		if fallbackURL, ok := dockerHostFallbackURL(n.url); ok {
-			resp, err = n.sendToURL(ctx, fallbackURL, data)
-		}
-		if err != nil {
-			return sanitizedSendError{op: "send webhook message", err: err}
-		}
+		return sanitizedSendError{op: "create webhook request", err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for key, value := range n.headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return sanitizedSendError{op: "send webhook message", err: err}
 	}
 	defer resp.Body.Close()
 
@@ -58,79 +63,29 @@ func (n *WebhookNotifier) Send(ctx context.Context, msg NotifyMessage) error {
 	return nil
 }
 
-func (n *WebhookNotifier) sendToURL(ctx context.Context, targetURL string, data []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("create webhook request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for key, value := range n.headers {
-		req.Header.Set(key, value)
-	}
-	return n.client.Do(req)
-}
-
 func (n *WebhookNotifier) Type() string {
 	return "webhook"
 }
 
 func validateWebhookURL(rawURL string) error {
-	parsed, err := url.ParseRequestURI(rawURL)
-	if err != nil {
-		return fmt.Errorf("invalid webhook url")
-	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return fmt.Errorf("webhook url must use http or https")
-	}
-	if parsed.Host == "" {
-		return fmt.Errorf("webhook url host is required")
+	if _, err := target.HTTPURL(rawURL); err != nil {
+		return fmt.Errorf("invalid or disallowed http(s) webhook url")
 	}
 	return nil
-}
-
-func dockerHostFallbackURL(rawURL string) (string, bool) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return "", false
-	}
-	switch strings.ToLower(parsed.Hostname()) {
-	case "localhost", "127.0.0.1", "::1":
-	default:
-		return "", false
-	}
-	port := parsed.Port()
-	parsed.Host = "host.docker.internal"
-	if port != "" {
-		parsed.Host += ":" + port
-	}
-	return parsed.String(), true
 }
 
 func validateWebhookHeaders(headers map[string]string) error {
+	seen := make(map[string]bool, len(headers))
 	for key, value := range headers {
-		if !isValidHTTPHeaderName(key) {
-			return fmt.Errorf("invalid webhook header name %q", key)
+		name := strings.ToLower(key)
+		if seen[name] || !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) || value == "[redacted]" {
+			return fmt.Errorf("invalid webhook header")
 		}
-		if strings.ContainsAny(value, "\r\n") {
-			return fmt.Errorf("invalid webhook header value for %q", key)
+		seen[name] = true
+		switch name {
+		case "host", "connection", "proxy-authorization", "proxy-connection", "transfer-encoding", "content-length", "upgrade", "trailer", "forwarded", "x-forwarded-host", "x-forwarded-proto", "x-original-url", "x-rewrite-url":
+			return fmt.Errorf("unsupported webhook header")
 		}
 	}
 	return nil
-}
-
-func isValidHTTPHeaderName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for _, ch := range name {
-		switch {
-		case ch >= 'a' && ch <= 'z':
-		case ch >= 'A' && ch <= 'Z':
-		case ch >= '0' && ch <= '9':
-		case strings.ContainsRune("!#$%&'*+-.^_`|~", ch):
-		default:
-			return false
-		}
-	}
-	return true
 }

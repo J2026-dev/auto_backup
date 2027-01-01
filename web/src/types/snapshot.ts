@@ -1,14 +1,20 @@
 export interface Snapshot {
   id: string;
   time: string;
-  paths: string[];
-  hostname: string;
-  username: string;
+  snapshot_id?: string;
+  timestamp?: string;
+  paths: string[] | null;
+  hostname?: string;
+  username?: string;
+  size?: number;
   tags?: string[];
 }
 
 export interface SnapshotRefreshResponse {
-  message_id: string;
+  queued?: boolean;
+  count?: number;
+  snapshots?: Snapshot[];
+  message_id?: string;
   command_id?: string;
   message?: string;
 }

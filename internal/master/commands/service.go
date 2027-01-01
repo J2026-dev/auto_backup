@@ -257,108 +257,74 @@ func (s *Service) CompleteTaskResult(ctx context.Context, agentID string, messag
 	return err
 }
 
+// IsActiveBackup is the admission check for progress, not for completion.
+// Scheduled backups have no Master-side running task; their final reports go
+// through the separate scheduled-result path.
+func (s *Service) IsActiveBackup(agentID, messageID string) bool {
+	if s == nil || s.DB == nil || s.DB.DB == nil || agentID == "" || messageID == "" {
+		return false
+	}
+	var count int64
+	err := s.DB.DB.Table("agent_commands AS c").
+		Joins("JOIN task_histories AS h ON h.command_id = c.id AND h.agent_id = c.agent_id AND h.message_id = c.message_id").
+		Where("c.agent_id = ? AND c.message_id = ? AND c.type = ? AND c.status IN ?", agentID, messageID, protocol.TypeBackupNow, dispatchedStatuses()).
+		Where("(c.deadline_at IS NULL OR c.deadline_at > ?) AND h.type = ? AND h.status = ?", s.now(), "backup", TaskStatusRunning).
+		Count(&count).Error
+	return err == nil && count == 1
+}
+
+func dispatchedStatuses() []string {
+	return []string{CommandStatusDispatched, CommandStatusRunning}
+}
+
 func (s *Service) CompleteTaskResultWith(ctx context.Context, agentID string, messageID string, result protocol.TaskResultPayload, apply func(*gorm.DB) error) (bool, error) {
-	if s == nil || s.DB == nil || s.DB.DB == nil || messageID == "" {
+	if !result.ValidForAgent(agentID) {
 		return false, nil
 	}
-	if agentID == "" {
-		agentID = result.AgentID
-	}
-
-	rawResult, err := json.Marshal(result)
-	if err != nil {
-		return false, fmt.Errorf("marshal command result: %w", err)
-	}
-	now := s.now()
-	commandStatus := CommandStatusFailed
+	status := CommandStatusFailed
+	errorMessage := result.ErrorLog
 	switch result.Status {
 	case TaskStatusSuccess:
-		commandStatus = CommandStatusSucceeded
+		status, errorMessage = CommandStatusSucceeded, ""
 	case TaskStatusCancelled:
-		commandStatus = CommandStatusCancelled
+		status = CommandStatusCancelled
+	case TaskStatusTimeout:
+		status = CommandStatusTimeout
 	}
-
-	errorMessage := result.ErrorLog
-	if commandStatus == CommandStatusSucceeded {
-		errorMessage = ""
-	}
-	startedAt := nullableTime(result.StartedAt)
-	finishedAt := nullableTime(result.FinishedAt)
-	if finishedAt == nil && isTaskTerminal(result.Status) {
-		finishedAt = &now
-	}
-
-	completed := false
-	err = s.DB.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var command db.AgentCommand
-		err := tx.
-			Where(
-				"agent_id = ? AND message_id = ? AND type IN ? AND status NOT IN ?",
-				agentID,
-				messageID,
-				[]string{protocol.TypeBackupNow, protocol.TypeRestoreReq, protocol.TypeSelectiveRestoreReq, protocol.TypeMaintenance},
-				terminalStatuses(),
-			).
-			First(&command).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
+	return s.completeAgentResult(ctx, agentID, messageID, result.TaskType, result, status, errorMessage, func(tx *gorm.DB, command db.AgentCommand, now time.Time) error {
+		finishedAt := nullableTime(result.FinishedAt)
+		if finishedAt == nil {
+			finishedAt = &now
 		}
-		if err != nil {
-			return err
+		updates := map[string]any{
+			"status": result.Status, "duration_ms": result.DurationMs, "repo_size": result.RepoSize,
+			"error_log": result.ErrorLog, "output": result.Output, "finished_at": finishedAt, "updated_at": now,
 		}
-
-		expectedTaskType, ok := taskTypeForCommand(command.Type)
-		if !ok || result.TaskType != expectedTaskType {
-			return nil
+		if !result.StartedAt.IsZero() {
+			updates["started_at"] = result.StartedAt
 		}
-
-		if apply != nil {
-			if err := apply(tx); err != nil {
-				return err
-			}
+		history := tx.Model(&db.TaskHistory{}).
+			Where("command_id = ? AND agent_id = ? AND message_id = ? AND type = ? AND status = ?",
+				command.ID, agentID, messageID, result.TaskType, TaskStatusRunning)
+		// The restore target belongs to the request. An omitted result ID
+		// must not clear it, nor may a different ID replace it.
+		if result.TaskType == "restore" && result.SnapshotID != "" {
+			history = history.Where("snapshot_id = ?", result.SnapshotID)
+		} else if result.TaskType == "backup" {
+			updates["snapshot_id"] = result.SnapshotID
 		}
-
-		update := tx.Model(&db.AgentCommand{}).
-			Where("id = ? AND status NOT IN ?", command.ID, terminalStatuses()).
-			Updates(map[string]any{
-				"status":        commandStatus,
-				"result":        string(rawResult),
-				"error_message": errorMessage,
-				"completed_at":  &now,
-				"updated_at":    now,
-			})
+		update := history.Updates(updates)
 		if update.Error != nil {
 			return update.Error
 		}
-		if update.RowsAffected == 0 {
+		if update.RowsAffected != 1 {
 			return errCommandNotActive
 		}
-
-		taskUpdates := map[string]any{
-			"status":      result.Status,
-			"snapshot_id": result.SnapshotID,
-			"duration_ms": result.DurationMs,
-			"repo_size":   result.RepoSize,
-			"error_log":   result.ErrorLog,
-			"output":      result.Output,
-			"finished_at": finishedAt,
-			"updated_at":  now,
+		if apply != nil {
+			return apply(tx)
 		}
-		if startedAt != nil {
-			taskUpdates["started_at"] = startedAt
-		}
-		if err := tx.Model(&db.TaskHistory{}).
-			Where("command_id = ?", command.ID).
-			Updates(taskUpdates).Error; err != nil {
-			return err
-		}
-		completed = true
 		return nil
 	})
-	if errors.Is(err, errCommandNotActive) {
-		return false, nil
-	}
-	return completed, err
 }
 
 func (s *Service) CompleteSnapshotList(ctx context.Context, agentID string, messageID string, result protocol.SnapshotListRespPayload) error {
@@ -367,58 +333,63 @@ func (s *Service) CompleteSnapshotList(ctx context.Context, agentID string, mess
 }
 
 func (s *Service) CompleteSnapshotListWith(ctx context.Context, agentID string, messageID string, result protocol.SnapshotListRespPayload, apply func(*gorm.DB) error) (bool, error) {
-	if s == nil || s.DB == nil || s.DB.DB == nil || messageID == "" {
+	if agentID == "" || (result.AgentID != "" && result.AgentID != agentID) {
 		return false, nil
 	}
-	if agentID == "" {
-		agentID = result.AgentID
+	status := CommandStatusSucceeded
+	if result.Error != "" {
+		status = CommandStatusFailed
 	}
+	return s.completeAgentResult(ctx, agentID, messageID, "", result, status, result.Error, func(tx *gorm.DB, _ db.AgentCommand, _ time.Time) error {
+		if result.Error == "" && apply != nil {
+			return apply(tx)
+		}
+		return nil
+	})
+}
 
-	rawResult, err := json.Marshal(result)
-	if err != nil {
-		return false, fmt.Errorf("marshal command result: %w", err)
+// Claim a dispatched command before running any side effects. The claim,
+// history and snapshot writes commit together. A scanner tick is not a grace
+// period: an expired command cannot accept a result, even before the next scan.
+func (s *Service) completeAgentResult(ctx context.Context, agentID, messageID, taskType string, result any, status, errorMessage string, apply func(*gorm.DB, db.AgentCommand, time.Time) error) (bool, error) {
+	if s == nil || s.DB == nil || s.DB.DB == nil || agentID == "" || messageID == "" {
+		return false, nil
 	}
-	now := s.now()
-
 	completed := false
-	err = s.DB.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.DB.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var command db.AgentCommand
-		err := tx.
-			Where(
-				"agent_id = ? AND message_id = ? AND type = ? AND status NOT IN ?",
-				agentID,
-				messageID,
-				protocol.TypeSnapshotListReq,
-				terminalStatuses(),
-			).
-			First(&command).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		lookup := tx.Select("id", "agent_id", "message_id", "type", "status", "deadline_at").
+			Where("agent_id = ? AND message_id = ? AND status IN ?", agentID, messageID, dispatchedStatuses()).Limit(1).Find(&command)
+		if lookup.Error != nil || lookup.RowsAffected == 0 {
+			return lookup.Error
+		}
+		if taskType == "" {
+			if command.Type != protocol.TypeSnapshotListReq {
+				return nil
+			}
+		} else if expected, ok := taskTypeForCommand(command.Type); !ok || taskType != expected {
 			return nil
 		}
-		if err != nil {
+		now := s.now()
+		if command.DeadlineAt != nil && !command.DeadlineAt.After(now) {
+			_, err := timeoutCommandAndTaskTx(tx, command, now)
 			return err
 		}
-
-		if apply != nil {
-			if err := apply(tx); err != nil {
-				return err
-			}
+		raw, err := json.Marshal(result)
+		if err != nil {
+			return fmt.Errorf("marshal command result: %w", err)
 		}
-
 		update := tx.Model(&db.AgentCommand{}).
-			Where("id = ? AND status NOT IN ?", command.ID, terminalStatuses()).
+			Where("id = ? AND status = ? AND type = ? AND agent_id = ? AND message_id = ?", command.ID, command.Status, command.Type, agentID, messageID).
 			Updates(map[string]any{
-				"status":        CommandStatusSucceeded,
-				"result":        string(rawResult),
-				"error_message": "",
-				"completed_at":  &now,
-				"updated_at":    now,
+				"status": status, "result": string(raw), "error_message": errorMessage,
+				"completed_at": now, "updated_at": now,
 			})
-		if update.Error != nil {
+		if update.Error != nil || update.RowsAffected == 0 {
 			return update.Error
 		}
-		if update.RowsAffected == 0 {
-			return errCommandNotActive
+		if err := apply(tx, command, now); err != nil {
+			return err
 		}
 		completed = true
 		return nil
@@ -426,7 +397,7 @@ func (s *Service) CompleteSnapshotListWith(ctx context.Context, agentID string, 
 	if errors.Is(err, errCommandNotActive) {
 		return false, nil
 	}
-	return completed, err
+	return completed && err == nil, err
 }
 
 func (s *Service) FailCommand(ctx context.Context, agentID string, messageID string, errorText string) error {
@@ -500,7 +471,7 @@ func (s *Service) CancelCommand(ctx context.Context, commandID string) (CancelCo
 }
 
 func (s *Service) completeCommand(ctx context.Context, agentID string, messageID string, commandType string, status string, result any, errorText string) error {
-	if s == nil || s.DB == nil || s.DB.DB == nil || messageID == "" {
+	if s == nil || s.DB == nil || s.DB.DB == nil || agentID == "" || messageID == "" {
 		return nil
 	}
 
@@ -520,9 +491,9 @@ func (s *Service) completeCommand(ctx context.Context, agentID string, messageID
 	}
 
 	query := s.DB.DB.WithContext(ctx).Model(&db.AgentCommand{}).
-		Where("message_id = ? AND status NOT IN ?", messageID, terminalStatuses())
-	if agentID != "" {
-		query = query.Where("agent_id = ?", agentID)
+		Where("agent_id = ? AND message_id = ? AND status NOT IN ?", agentID, messageID, terminalStatuses())
+	if commandType == protocol.TypeSnapshotListReq {
+		query = query.Where("status IN ? AND (deadline_at IS NULL OR deadline_at > ?)", dispatchedStatuses(), now)
 	}
 	if commandType != "" {
 		query = query.Where("type = ?", commandType)
@@ -563,31 +534,37 @@ func (s *Service) TimeoutExpired(ctx context.Context) (int64, error) {
 func (s *Service) timeoutCommandAndTask(ctx context.Context, command db.AgentCommand, now time.Time) (int64, error) {
 	var rows int64
 	err := s.DB.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		update := tx.Model(&db.AgentCommand{}).
-			Where("id = ? AND status IN ?", command.ID, []string{CommandStatusPending, CommandStatusDispatched, CommandStatusRunning}).
-			Updates(map[string]any{
-				"status":        CommandStatusTimeout,
-				"error_message": "command timeout",
-				"completed_at":  &now,
-				"updated_at":    now,
-			})
-		if update.Error != nil {
-			return update.Error
-		}
-		rows = update.RowsAffected
-		if rows == 0 {
-			return nil
-		}
-		return tx.Model(&db.TaskHistory{}).
-			Where("command_id = ? AND status IN ?", command.ID, []string{TaskStatusPending, TaskStatusRunning}).
-			Updates(map[string]any{
-				"status":      TaskStatusTimeout,
-				"error_log":   "command timeout",
-				"finished_at": &now,
-				"updated_at":  now,
-			}).Error
+		var err error
+		rows, err = timeoutCommandAndTaskTx(tx, command, now)
+		return err
 	})
 	return rows, err
+}
+
+func timeoutCommandAndTaskTx(tx *gorm.DB, command db.AgentCommand, now time.Time) (int64, error) {
+	update := tx.Model(&db.AgentCommand{}).
+		Where("id = ? AND status IN ?", command.ID, []string{CommandStatusPending, CommandStatusDispatched, CommandStatusRunning}).
+		Updates(map[string]any{
+			"status":        CommandStatusTimeout,
+			"error_message": "command timeout",
+			"completed_at":  &now,
+			"updated_at":    now,
+		})
+	if update.Error != nil {
+		return 0, update.Error
+	}
+	rows := update.RowsAffected
+	if rows == 0 {
+		return 0, nil
+	}
+	return rows, tx.Model(&db.TaskHistory{}).
+		Where("command_id = ? AND agent_id = ? AND message_id = ? AND status IN ?", command.ID, command.AgentID, command.MessageID, []string{TaskStatusPending, TaskStatusRunning}).
+		Updates(map[string]any{
+			"status":      TaskStatusTimeout,
+			"error_log":   "command timeout",
+			"finished_at": &now,
+			"updated_at":  now,
+		}).Error
 }
 
 func (s *Service) sendTimeoutCancel(command db.AgentCommand) {
@@ -941,10 +918,6 @@ func isTerminal(status string) bool {
 
 func terminalStatuses() []string {
 	return []string{CommandStatusSucceeded, CommandStatusFailed, CommandStatusTimeout, CommandStatusCancelled}
-}
-
-func isTaskTerminal(status string) bool {
-	return status == TaskStatusSuccess || status == TaskStatusFailed || status == TaskStatusTimeout || status == TaskStatusCancelled
 }
 
 func nullableTime(value time.Time) *time.Time {

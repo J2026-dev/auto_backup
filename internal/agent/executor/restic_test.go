@@ -302,7 +302,6 @@ func TestBuildLsSnapshotCmdIncludesSnapshotIDAndJSON(t *testing.T) {
 	assertArgsEqual(t, cmd.Args, []string{
 		"restic",
 		"ls",
-		"abc123",
 		"--json",
 		"--no-lock",
 		"-r",
@@ -311,6 +310,8 @@ func TestBuildLsSnapshotCmdIncludesSnapshotIDAndJSON(t *testing.T) {
 		pwFile,
 		"-o",
 		"rclone.args=serve restic --stdio",
+		"--",
+		"abc123",
 	})
 }
 
@@ -353,7 +354,6 @@ func TestBuildRestoreCmdIncludesSnapshotAndTarget(t *testing.T) {
 	assertArgsEqual(t, cmd.Args, []string{
 		"restic",
 		"restore",
-		"abc123",
 		"--target",
 		"/restore/target",
 		"--no-lock",
@@ -363,6 +363,8 @@ func TestBuildRestoreCmdIncludesSnapshotAndTarget(t *testing.T) {
 		pwFile,
 		"-o",
 		"rclone.args=serve restic --stdio",
+		"--",
+		"abc123",
 	})
 }
 
@@ -379,7 +381,6 @@ func TestBuildRestoreCmdWithIncludePaths(t *testing.T) {
 	assertArgsEqual(t, cmd.Args, []string{
 		"restic",
 		"restore",
-		"abc123",
 		"--target",
 		"/restore/target",
 		"--include",
@@ -393,6 +394,8 @@ func TestBuildRestoreCmdWithIncludePaths(t *testing.T) {
 		pwFile,
 		"-o",
 		"rclone.args=serve restic --stdio",
+		"--",
+		"abc123",
 	})
 }
 
@@ -427,7 +430,6 @@ func TestBuildRestoreCmdWithEmptyIncludesHasNoIncludeFlag(t *testing.T) {
 	assertArgsEqual(t, cmd.Args, []string{
 		"restic",
 		"restore",
-		"abc123",
 		"--target",
 		"/restore/target",
 		"--no-lock",
@@ -437,7 +439,31 @@ func TestBuildRestoreCmdWithEmptyIncludesHasNoIncludeFlag(t *testing.T) {
 		pwFile,
 		"-o",
 		"rclone.args=serve restic --stdio",
+		"--",
+		"abc123",
 	})
+}
+
+func TestResticSnapshotSelectors(t *testing.T) {
+	r := ResticRunner{}
+	ctx := context.Background()
+	for _, id := range []string{"latest", "aB12f", "0123456789abcdef", strings.Repeat("c", 64)} {
+		cmd := r.buildLsSnapshotCmdContext(ctx, id, "--file", "/etc")
+		assertArgsEqual(t, cmd.Args[len(cmd.Args)-4:], []string{"--", id, "--file", "/etc"})
+		cmd, err := r.buildRestoreCmdWithIncludesChecked(ctx, id, "/restore", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertArgsEqual(t, cmd.Args[len(cmd.Args)-2:], []string{"--", id})
+	}
+	for _, id := range []string{"", "--help", "-r", "--", "abc:/etc", "abc/def", "a b", "abc\n", " latest", "LATEST", "abcd_ef", "snap-1", strings.Repeat("a", 65)} {
+		if _, err := r.LsSnapshot(ctx, id); err == nil || err.Error() != "invalid snapshot ID" {
+			t.Fatalf("LsSnapshot(%q): %v", id, err)
+		}
+		if err := r.RestoreSnapshot(ctx, id, "/restore", nil); err == nil || err.Error() != "invalid snapshot ID" {
+			t.Fatalf("RestoreSnapshot(%q): %v", id, err)
+		}
+	}
 }
 
 func TestInitRepoIgnoresAlreadyInitializedError(t *testing.T) {
@@ -1265,7 +1291,7 @@ func TestRclonePolicyArgsAppliedToBothBackends(t *testing.T) {
 		t.Fatalf("remote: %q", remote)
 	}
 	r := ResticRunner{RcloneConfPath: conf, RcloneExtraArgs: extra}
-	for _, cmd := range []*exec.Cmd{r.buildBackupCmd([]string{"/data"}, nil), r.buildRestoreCmdWithIncludes("snap", "/tmp/target", nil), r.buildSnapshotsCmd()} {
+	for _, cmd := range []*exec.Cmd{r.buildBackupCmd([]string{"/data"}, nil), r.buildRestoreCmdWithIncludes("abc123", "/tmp/target", nil), r.buildSnapshotsCmd()} {
 		assertEnvContains(t, cmd.Env, "RCLONE_CONFIG="+conf)
 		args := strings.Join(cmd.Args, " ")
 		if strings.Contains(args, conf) || !strings.Contains(args, "rclone.args=serve restic --stdio "+strings.Join(want, " ")+" -o rclone.connections=2") {

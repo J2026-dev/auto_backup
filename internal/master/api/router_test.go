@@ -77,8 +77,9 @@ func TestRouterAssemblySessionCookieAccessesProtectedRoute(t *testing.T) {
 	setup := setupRouterAssembly(t)
 
 	initResponse := postJSON(t, setup.router, "/api/auth/init", map[string]string{
-		"username": "admin",
-		"password": "secret123",
+		"username":        "admin",
+		"password":        "integration-secret",
+		"bootstrap_token": bootstrapTokenForTest(t, setup.database),
 	})
 	require.Equal(t, http.StatusOK, initResponse.Code, initResponse.Body.String())
 	cookie := getSessionCookie(t, initResponse)
@@ -95,8 +96,9 @@ func TestRouterAssemblySnapshotRefreshQueuesDurableCommand(t *testing.T) {
 	setup := setupRouterAssembly(t)
 
 	initResponse := postJSON(t, setup.router, "/api/auth/init", map[string]string{
-		"username": "admin",
-		"password": "secret123",
+		"username":        "admin",
+		"password":        "integration-secret",
+		"bootstrap_token": bootstrapTokenForTest(t, setup.database),
 	})
 	require.Equal(t, http.StatusOK, initResponse.Code, initResponse.Body.String())
 	cookie := getSessionCookie(t, initResponse)
@@ -105,6 +107,7 @@ func TestRouterAssemblySnapshotRefreshQueuesDurableCommand(t *testing.T) {
 	require.NoError(t, setup.database.DB.Create(&agent).Error)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/agents/"+agent.ID+"/snapshots/refresh", nil)
+	req.Header.Set("X-CSRF-Token", requireMap(t, parseJSON(t, initResponse)["data"])["csrf_token"].(string))
 	req.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	setup.router.ServeHTTP(w, req)
@@ -168,7 +171,7 @@ func TestRouterAssemblyHealthRoutesBypassFrontendAndAuth(t *testing.T) {
 	}{
 		{path: "/health", statusCode: http.StatusOK, contains: `"status":"healthy"`},
 		{path: "/ready", statusCode: http.StatusOK, contains: `"status":"ready"`},
-		{path: "/metrics", statusCode: http.StatusOK, contains: "auto_backup_agents_total"},
+		{path: "/metrics", statusCode: http.StatusUnauthorized, contains: "unauthorized"},
 	} {
 		t.Run(testCase.path, func(t *testing.T) {
 			w := routerAssemblyRequest(setup.router, http.MethodGet, testCase.path, nil)

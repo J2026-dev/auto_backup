@@ -48,6 +48,10 @@ func TestEmailNotifierSendUsesSMTPRecipientsAndMessage(t *testing.T) {
 	config.SMTPUsername = ""
 	config.SMTPPassword = ""
 	notifier := NewEmailNotifier(config)
+	// Only this fixture may connect to the in-process loopback SMTP server.
+	notifier.dialer = func(_ context.Context, _, addr string, _ time.Duration, _ *tls.Config) (*smtp.Client, error) {
+		return smtp.Dial(addr)
+	}
 
 	err := notifier.Send(context.Background(), NotifyMessage{
 		Title:     "Agent Offline",
@@ -225,4 +229,23 @@ func TestDefaultEmailDialerCanCreateTLSClientArgumentShape(t *testing.T) {
 	var _ emailDialer = func(ctx context.Context, network, address string, timeout time.Duration, tlsConfig *tls.Config) (*smtp.Client, error) {
 		return defaultEmailDialer(ctx, network, address, timeout, tlsConfig)
 	}
+}
+
+func TestEmailBodyEscapesOnlyDynamicHTMLInContext(t *testing.T) {
+	config := validEmailConfig()
+	config.BodyFormat = "html"
+	config.BodyTemplate = `<p title="{{.AgentName}}">{{.Body}}</p><a href="{{.Title}}">link</a>`
+	msg := NotifyMessage{Title: `javascript:alert(1)`, AgentName: `node" onload="run`, Body: `<b>hello</b> & goodbye`}
+	data, err := NewEmailNotifier(config).renderMessage(msg)
+	require.NoError(t, err)
+	_, body, ok := strings.Cut(string(data), "\r\n\r\n")
+	require.True(t, ok)
+	assert.Contains(t, body, `<p title="node&#34; onload=&#34;run">&lt;b&gt;hello&lt;/b&gt; &amp; goodbye</p>`)
+	assert.Contains(t, body, `href="#ZgotmplZ"`)
+	assert.NotContains(t, body, "javascript:")
+	config.BodyFormat = "text"
+	config.BodyTemplate = "{{.Body}}"
+	data, err = NewEmailNotifier(config).renderMessage(msg)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), msg.Body)
 }

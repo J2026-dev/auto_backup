@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +84,7 @@ func TestCollectLogsFromJournalctl_LimitsOutputAtSource(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "journalctl"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir)
 
-	result, err := collectLogsFromJournalctl(12)
+	result, err := collectLogsFromJournalctl(context.Background(), 12)
 
 	require.NoError(t, err)
 	assert.LessOrEqual(t, len(result), 12)
@@ -135,7 +136,7 @@ func TestCollectLogs_ReturnsNoSourceError(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 
-	logs, err := collectLogs(filepath.Join(dir, "missing.log"), 1024)
+	logs, err := collectLogs(context.Background(), filepath.Join(dir, "missing.log"), 1024)
 
 	assert.Empty(t, logs)
 	require.Error(t, err)
@@ -147,7 +148,7 @@ func TestDetectLogSource_Fallback(t *testing.T) {
 	logFile := filepath.Join(dir, "agent.log")
 	require.NoError(t, os.WriteFile(logFile, []byte("test\n"), 0o644))
 
-	source := detectLogSource(logFile)
+	source := detectLogSource(context.Background(), logFile)
 	assert.Equal(t, logSourceFile, source)
 }
 
@@ -163,8 +164,7 @@ func TestHandler_HandleCollectLogsReq(t *testing.T) {
 
 	handler.Handle(*msg)
 
-	require.Len(t, sent.messages, 1)
-	resp := sent.messages[0]
+	resp := waitForMessageType(t, sent, protocol.TypeCollectLogsResp, time.Second)
 	assert.Equal(t, protocol.TypeCollectLogsResp, resp.Type)
 	assert.Equal(t, msg.ID, resp.ID)
 	payload, err := protocol.ParsePayload[protocol.CollectLogsRespPayload](&resp)
@@ -192,8 +192,8 @@ func TestHandler_InjectedLogFileBypassesJournalctlDetection(t *testing.T) {
 
 	handler.Handle(*msg)
 
-	require.Len(t, sent.messages, 1)
-	payload, err := protocol.ParsePayload[protocol.CollectLogsRespPayload](&sent.messages[0])
+	resp := waitForMessageType(t, sent, protocol.TypeCollectLogsResp, time.Second)
+	payload, err := protocol.ParsePayload[protocol.CollectLogsRespPayload](&resp)
 	require.NoError(t, err)
 	assert.Contains(t, payload.Logs, "injected log")
 	assert.NotContains(t, payload.Logs, "host journal")
@@ -209,8 +209,8 @@ func TestHandler_HandleCollectLogsReqReportsReadError(t *testing.T) {
 
 	handler.Handle(*msg)
 
-	require.Len(t, sent.messages, 1)
-	payload, err := protocol.ParsePayload[protocol.CollectLogsRespPayload](&sent.messages[0])
+	resp := waitForMessageType(t, sent, protocol.TypeCollectLogsResp, time.Second)
+	payload, err := protocol.ParsePayload[protocol.CollectLogsRespPayload](&resp)
 	require.NoError(t, err)
 	assert.Empty(t, payload.Logs)
 	assert.Contains(t, payload.Error, "/nonexistent/path/agent.log")

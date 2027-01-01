@@ -36,6 +36,7 @@ func TestTelegramNotifierSendPostsMessageToBotAPI(t *testing.T) {
 		ChatID:   "-100999888",
 		BaseURL:  server.URL,
 	})
+	tg.client.Transport = server.Client().Transport
 	msg := NotifyMessage{
 		Title:     "Backup Failed",
 		Body:      "restic exit code 1 - repository locked",
@@ -73,6 +74,7 @@ func TestTelegramNotifierEscapesHTMLDynamicFields(t *testing.T) {
 		ChatID:   "chat",
 		BaseURL:  server.URL,
 	})
+	tg.client.Transport = server.Client().Transport
 
 	err := tg.Send(context.Background(), NotifyMessage{
 		Title:     `<bad & title>`,
@@ -102,6 +104,7 @@ func TestTelegramNotifierSendReturnsAPIError(t *testing.T) {
 		ChatID:   "-100invalid",
 		BaseURL:  server.URL,
 	})
+	tg.client.Transport = server.Client().Transport
 
 	err := tg.Send(context.Background(), NotifyMessage{Title: "Test", Timestamp: time.Now()})
 
@@ -122,6 +125,7 @@ func TestTelegramNotifierSendAPIErrorDoesNotLeakEchoedTokenOrPath(t *testing.T) 
 		ChatID:   "chat",
 		BaseURL:  server.URL,
 	})
+	tg.client.Transport = server.Client().Transport
 
 	err := tg.Send(context.Background(), NotifyMessage{Title: "Test", Timestamp: time.Now()})
 
@@ -159,6 +163,7 @@ func TestTelegramNotifierSendReturnsNetworkOrContextError(t *testing.T) {
 		ChatID:   "chat",
 		BaseURL:  server.URL,
 	})
+	tg.client.Transport = server.Client().Transport
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,26 @@ import (
 	"github.com/J2026-dev/auto_backup/internal/agent/executor"
 	"github.com/J2026-dev/auto_backup/internal/master/storagecheck"
 )
+
+// The production probe disallows loopback targets. Point only the test's
+// subprocess at its loopback fixture; the real probe commands still run.
+type fixtureWebDAVRunner struct {
+	fixtureURL string
+	configPath string
+}
+
+const probeFixtureURL = "https://webdav.example.test/dav"
+
+func (r fixtureWebDAVRunner) Run(ctx context.Context, configPath string, args ...string) error {
+	config, err := os.ReadFile(configPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(r.configPath, []byte(strings.ReplaceAll(string(config), probeFixtureURL, r.fixtureURL)), 0o600); err != nil {
+		return err
+	}
+	return (storagecheck.ExecRunner{}).Run(ctx, r.configPath, args...)
+}
 
 // This test deliberately uses real executables, local temporary data and an
 // authenticated loopback endpoint. No user credentials or cloud account needed.
@@ -43,7 +64,11 @@ func TestWebDAVBackupAndRestore(t *testing.T) {
 	}))
 	defer server.Close()
 	params := map[string]string{"url": server.URL + "/dav", "user": "backup@example.test", "pass": secret}
-	check := storagecheck.NewService(nil).Test(ctx, storagecheck.Request{RcloneType: "webdav", RcloneConfig: params, VerifyWrite: true})
+	rejected := storagecheck.NewService(nil).Test(ctx, storagecheck.Request{RcloneType: "webdav", RcloneConfig: params})
+	require.False(t, rejected.OK, "production probe must disallow loopback")
+	probeParams := map[string]string{"url": probeFixtureURL, "user": params["user"], "pass": secret}
+	probeRunner := fixtureWebDAVRunner{fixtureURL: params["url"], configPath: filepath.Join(t.TempDir(), "rclone.conf")}
+	check := storagecheck.NewService(probeRunner).Test(ctx, storagecheck.Request{RcloneType: "webdav", RcloneConfig: probeParams, VerifyWrite: true})
 	require.True(t, check.OK, check.Error)
 	files, err := os.ReadDir(root)
 	require.NoError(t, err)

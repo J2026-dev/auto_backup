@@ -251,3 +251,29 @@ func postBrowseJSON(t *testing.T, router http.Handler, path string, body map[str
 	router.ServeHTTP(w, req)
 	return w
 }
+
+func TestBrowseAndDirSizeRelayAgentErrors(t *testing.T) {
+	for _, route := range []string{"browse", "dir-size"} {
+		t.Run(route, func(t *testing.T) {
+			setup := setupBrowseAPI(t)
+			agent := createBrowseAgent(t, setup.database, "online")
+			setup.hub.Add(agent.ID, nil)
+			setup.handler.sendAndWait = func(_ string, msg protocol.Message, _ time.Duration) (<-chan protocol.Message, error) {
+				kind := protocol.TypeDirBrowseResp
+				if route == "dir-size" {
+					kind = protocol.TypeDirSizeResp
+				}
+				resp, err := protocol.NewMessage(kind, gin.H{"path": "/etc", "error": "permission denied"})
+				require.NoError(t, err)
+				resp.ID = msg.ID
+				ch := make(chan protocol.Message, 1)
+				ch <- *resp
+				close(ch)
+				return ch, nil
+			}
+			w := postBrowseJSON(t, setup.router, "/api/agents/"+agent.ID+"/"+route, gin.H{"path": "/etc"})
+			require.Equal(t, http.StatusBadGateway, w.Code)
+			require.JSONEq(t, `{"ok":false,"error":"permission denied"}`, w.Body.String())
+		})
+	}
+}

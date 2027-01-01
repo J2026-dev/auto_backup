@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/J2026-dev/auto_backup/internal/master/commands"
 	"github.com/J2026-dev/auto_backup/internal/master/db"
+	"github.com/J2026-dev/auto_backup/internal/master/db/agentauth"
 	"github.com/J2026-dev/auto_backup/internal/master/events"
 	"github.com/J2026-dev/auto_backup/internal/master/logbuf"
 	"github.com/J2026-dev/auto_backup/internal/master/storagecheck"
@@ -118,7 +120,11 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	}
 
 	r := gin.New()
-	r.Use(gin.Recovery())
+	proxy, err := proxyHeaders(r, os.Getenv("AUTO_BACKUP_TRUSTED_PROXIES"))
+	if err != nil {
+		panic(fmt.Errorf("configure trusted proxies: %w", err))
+	}
+	r.Use(gin.Recovery(), proxy)
 
 	commandService := cfg.CommandService
 	if commandService == nil {
@@ -150,15 +156,16 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	notificationHandler := NewNotificationHandler(cfg.Database)
 	systemHandler := NewSystemHandler(cfg.Database)
 	systemHandler.Version = cfg.Version
+	systemHandler.Sessions = authHandler.Sessions
 	diagnosticHandler := NewDiagnosticHandler(cfg.Database, cfg.Hub, cfg.LogBuf)
 	diagnosticHandler.Version = cfg.Version
 	healthHandler := NewHealthHandler(cfg.Database, cfg.Hub)
 
-	public := r.Group("/api")
+	public := r.Group("/api", apiGuard)
 	public.GET("/auth/check", authHandler.CheckInit)
-	public.POST("/auth/init", authHandler.InitSetup)
-	public.POST("/auth/login", authHandler.Login)
-	public.POST("/agent/enroll", agentHandler.Enroll)
+	public.POST("/auth/init", publicWrite(10, 60), authHandler.InitSetup)
+	public.POST("/auth/login", publicWrite(10, 100), authHandler.Login)
+	public.POST("/agent/enroll", publicWrite(60, 300), agentHandler.Enroll)
 
 	agentWebSocket := cfg.AgentWebSocket
 	if agentWebSocket == nil {
@@ -166,8 +173,8 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	}
 	r.GET("/ws/agent", agentWebSocket)
 
-	protected := r.Group("/api")
-	protected.Use(RequireInit(cfg.Database), RequireAuth(authHandler.Sessions))
+	protected := r.Group("/api", apiGuard)
+	protected.Use(RequireInit(cfg.Database), RequireAuth(authHandler.Sessions), requireCSRF)
 	protected.POST("/auth/logout", authHandler.Logout)
 	protected.POST("/agents", agentHandler.Create)
 	protected.GET("/agents", agentHandler.List)
@@ -189,6 +196,7 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 
 	RegisterDownloadRoutes(r, cfg.Database.DataDir)
 	RegisterHealthRoutes(r, healthHandler)
+	r.GET("/metrics", requireMetrics(authHandler.Sessions, os.Getenv("AUTO_BACKUP_METRICS_TOKEN")), healthHandler.Metrics)
 	RegisterFrontendRoutes(r)
 
 	return r
@@ -196,8 +204,11 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 
 func AuthenticateAgentByToken(database *db.Database) func(token string) (string, error) {
 	return func(token string) (string, error) {
+		if strings.TrimSpace(token) == "" {
+			return "", fmt.Errorf("missing agent token")
+		}
 		var agent db.Agent
-		if err := database.DB.First(&agent, "agent_token = ?", token).Error; err != nil {
+		if err := database.DB.Select("id").First(&agent, "agent_token = ?", db.TokenDigest(token)).Error; err != nil {
 			return "", err
 		}
 		return agent.ID, nil
@@ -333,7 +344,7 @@ func durableTrackedPolicyPush(database *db.Database, agentID string, messageID s
 func unavailableAgentWebSocket(database *db.Database) gin.HandlerFunc {
 	authAgent := AuthenticateAgentByToken(database)
 	return func(c *gin.Context) {
-		token := c.Query("token")
+		token := agentauth.TakeToken(c.Request)
 		if token == "" {
 			c.JSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "missing token"})
 			return

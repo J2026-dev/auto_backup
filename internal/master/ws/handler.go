@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 
+	"github.com/J2026-dev/auto_backup/internal/master/db/agentauth"
 	"github.com/J2026-dev/auto_backup/internal/master/events"
 	"github.com/J2026-dev/auto_backup/pkg/protocol"
 )
@@ -79,7 +80,7 @@ func allowAgentOrigin(r *http.Request) bool {
 }
 
 func (h *Handler) HandleWebSocket(c *gin.Context) {
-	token := c.Query("token")
+	token := agentauth.TakeToken(c.Request)
 	if token == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"ok": false, "error": "missing token"})
 		return
@@ -97,11 +98,10 @@ func (h *Handler) HandleWebSocket(c *gin.Context) {
 	}
 
 	safeConn := NewSafeConn(conn)
-	h.hub.Add(agentID, safeConn)
-	h.resetCapabilityDispatch(agentID)
-	now := h.now()
-	h.hub.UpdateLastSeen(agentID, now)
-	h.updateAgentState(agentID, "online", &now)
+	if !h.registerConnection(agentID, token, safeConn) {
+		_ = safeConn.Close()
+		return
+	}
 	defer h.cleanupConnection(agentID, safeConn)
 	h.eventBus.Publish(events.Event{Type: events.AgentOnline, Payload: agentID})
 
@@ -118,6 +118,21 @@ func (h *Handler) HandleWebSocket(c *gin.Context) {
 	}
 
 	h.readLoop(agentID, safeConn)
+}
+
+// Never hold the session lock across a network upgrade. A rotation or deletion
+// may have completed during that upgrade, so recheck before exposing the socket.
+func (h *Handler) registerConnection(agentID, token string, conn *SafeConn) bool {
+	defer agentauth.LockSession(agentID)()
+	if id, err := h.authAgent(token); err != nil || id != agentID {
+		return false
+	}
+	h.hub.Add(agentID, conn)
+	h.resetCapabilityDispatch(agentID)
+	now := h.now()
+	h.hub.UpdateLastSeen(agentID, now)
+	h.updateAgentState(agentID, "online", &now)
+	return true
 }
 
 func (h *Handler) dispatchPendingCommands(agentID string) {
@@ -221,14 +236,14 @@ func (h *Handler) dispatch(agentID string, msg protocol.Message) {
 			},
 		})
 	case protocol.TypeTaskResult:
-		if h.ProgressCache != nil {
-			h.ProgressCache.Delete(agentID, msg.ID)
-		}
 		if h.taskResultProcess != nil {
 			if err := h.taskResultProcess(agentID, msg); err != nil {
 				log.Printf("process task result failed for agent %s: %v", agentID, err)
 				return
 			}
+		}
+		if h.ProgressCache != nil {
+			h.ProgressCache.Delete(agentID, msg.ID)
 		}
 		h.eventBus.Publish(events.Event{
 			Type: events.TaskResult,
@@ -240,6 +255,9 @@ func (h *Handler) dispatch(agentID string, msg protocol.Message) {
 	case protocol.TypeBackupProgress:
 		if h.ProgressCache != nil {
 			if progress, err := protocol.ParsePayload[protocol.BackupProgressPayload](&msg); err == nil {
+				if progress.AgentID != "" && progress.AgentID != agentID {
+					return
+				}
 				progress.AgentID = agentID
 				h.ProgressCache.Set(agentID, msg.ID, progress)
 			}
